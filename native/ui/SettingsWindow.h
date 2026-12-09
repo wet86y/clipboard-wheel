@@ -32,6 +32,8 @@ public:
     bool create(HINSTANCE instance, SaveCallback save, smk::updater::UpdateController* update_controller,
         std::wstring version_text);
     void show(const smk::core::AppSettings& settings);
+    // 同步快捷开关的已提交差异，保留窗口里未被设置轮盘改动的草稿。
+    void synchronize_quick_settings(const smk::core::AppSettings& previous, const smk::core::AppSettings& current);
     void detach_update_controller() noexcept;
 
 private:
@@ -78,8 +80,10 @@ private:
     [[nodiscard]] double page_content_height(int index) const;
 
     void load_controls();
+    void load_quick_settings_controls();
     void save_controls();
-    void refresh_sector_items(bool reset_to_default);
+    void select_sector_count(int count);
+    [[nodiscard]] int selected_sector_count() const;
     void update_value_labels();
     void set_switch_value(HWND toggle, bool checked);
     void update_text_cleaning_controls(); // 同步清洗父子开关的选中、可用状态。
@@ -146,12 +150,11 @@ private:
     int active_tab_ = 0;
     int hovered_chrome_item_ = -1;
     bool tracking_mouse_ = false;
-    bool circle_shape_selected_ = true;
-    bool rectangle_shape_selected_ = false;
+    bool six_sectors_selected_ = true; // 六扇区单选状态。
+    bool eight_sectors_selected_ = false; // 八扇区单选状态。
 
-    HWND shape_circle_ = nullptr;
-    HWND shape_rectangle_ = nullptr;
-    HWND sectors_ = nullptr;
+    HWND six_sectors_ = nullptr; // 六扇区单选控件。
+    HWND eight_sectors_ = nullptr; // 八扇区单选控件。
     HWND radius_ = nullptr;
     HWND radius_value_ = nullptr;
     HWND dead_zone_ = nullptr;

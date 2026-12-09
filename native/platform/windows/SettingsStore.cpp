@@ -296,7 +296,8 @@ smk::core::AppSettings SettingsStore::load() {
     return settings;
 }
 
-bool SettingsStore::save(const smk::core::AppSettings& input, std::wstring& error) const {
+bool SettingsStore::save(const smk::core::AppSettings& input, std::wstring& error,
+    const std::function<bool()>& may_commit) const {
     error.clear();
     try {
         auto settings = input;
@@ -380,6 +381,11 @@ bool SettingsStore::save(const smk::core::AppSettings& input, std::wstring& erro
         if (!write_succeeded) {
             DeleteFileW(temp.c_str());
             throw std::system_error(write_error ? write_error : ERROR_WRITE_FAULT, std::system_category());
+        }
+        if (may_commit && !may_commit()) {
+            DeleteFileW(temp.c_str());
+            error = L"本次设置操作已取消，未保存。";
+            return false;
         }
         if (!MoveFileExW(temp.c_str(), path_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             const DWORD move_error = GetLastError();

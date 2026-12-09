@@ -26,15 +26,14 @@ SettingsChromeLayout make_settings_chrome_layout(double width, double height) no
 BasicPageLayout make_basic_page_layout(double width) noexcept {
     width = std::max(600.0, width);
     BasicPageLayout result{};
-    result.card = {0.0, 0.0, width, 338.0};
-    result.clipboard_card = {0.0, 354.0, width, 294.0};
+    result.card = {0.0, 0.0, width, 300.0};
+    result.clipboard_card = {0.0, result.card.bottom() + 16.0, width, 294.0};
     result.startup_card = {0.0, result.clipboard_card.bottom() + 16.0, width, 182.0};
     result.content_height = result.startup_card.bottom() + 16.0;
-    result.circle_radio = {28.0, 84.0, 92.0, 32.0};
-    result.rectangle_radio = {128.0, 84.0, 92.0, 32.0};
-    result.sector_combo = {width - 248.0, 80.0, 220.0, 40.0};
+    result.six_sectors_radio = {28.0, 84.0, 112.0, 32.0};
+    result.eight_sectors_radio = {152.0, 84.0, 112.0, 32.0};
     for (std::size_t index = 0; index < result.sliders.size(); ++index) {
-        const double y = 170.0 + index * 52.0;
+        const double y = 132.0 + index * 52.0;
         result.sliders[index] = {154.0, y + 2.0, std::max(210.0, width - 326.0), 36.0};
         result.values[index] = {width - 142.0, y, 114.0, 40.0};
     }

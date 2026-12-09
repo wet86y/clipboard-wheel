@@ -123,7 +123,7 @@ bool AppHost::initialize(HINSTANCE instance, const std::vector<std::wstring>& ar
     }
     SMK_STARTUP_TRACE(L"wheel created");
     wheel_.set_failure_callback([this] {
-        if (mouse_hook_) mouse_hook_->cancel_session(mouse_hook_->generation());
+        if (mouse_hook_) mouse_hook_->cancel_session(wheel_session_generation_);
         cancel_wheel_no_action();
     });
     std::string update_repository = "wet86y/clipboard-wheel";
@@ -296,6 +296,8 @@ LRESULT CALLBACK AppHost::input_window_proc(HWND window, UINT message, WPARAM wp
 
 LRESULT AppHost::handle_input_message(UINT message, WPARAM wparam, LPARAM lparam) {
     synchronize_input_pause();
+    if (mouse_hook_ && wheel_.visible() && !mouse_hook_->accepts_session(wheel_session_generation_))
+        cancel_wheel_no_action();
     if (message == smk::windows::MouseHook::kEventMessage && mouse_hook_) {
         const auto event = static_cast<smk::windows::MouseHookEvent>(wparam);
         const auto generation = static_cast<std::uint32_t>(lparam);
@@ -307,29 +309,37 @@ LRESULT AppHost::handle_input_message(UINT message, WPARAM wparam, LPARAM lparam
             if (available) hook_unavailable_notified_ = false;
             return 0;
         }
-        if (generation != mouse_hook_->generation()) {
+        const auto event_point = mouse_hook_->take_event_point(event, generation);
+        if (!mouse_hook_->accepts_session(generation)) {
             if (event == smk::windows::MouseHookEvent::mouse_move)
                 mouse_hook_->complete_move(generation);
             return 0;
         }
-        const POINT point = mouse_hook_->event_point(event);
+        if (!event_point) return 0;
+        const POINT point = *event_point;
+        if (event != smk::windows::MouseHookEvent::middle_down
+            && event != smk::windows::MouseHookEvent::cancel
+            && generation != wheel_session_generation_) {
+            if (event == smk::windows::MouseHookEvent::mouse_move) mouse_hook_->complete_move(generation);
+            return 0;
+        }
         switch (event) {
         case smk::windows::MouseHookEvent::middle_down: {
-            if (!mouse_hook_->session_active()) break;
+            wheel_session_generation_ = generation;
             const bool shown = show_wheel(point);
             mouse_hook_->acknowledge_show(generation, shown);
             if (!shown) cancel_wheel_no_action();
             break;
         }
         case smk::windows::MouseHookEvent::mouse_move:
-            if (mouse_hook_->session_active()) update_wheel(point);
+            if (wheel_.visible()) update_wheel(point);
             mouse_hook_->complete_move(generation);
             break;
         case smk::windows::MouseHookEvent::middle_up:
             finish_wheel(point);
             break;
         case smk::windows::MouseHookEvent::right_down:
-            if (mouse_hook_->session_active()) toggle_selected_lock();
+            if (wheel_.visible()) handle_wheel_right_click(point);
             break;
         case smk::windows::MouseHookEvent::cancel:
             cancel_wheel_no_action();
@@ -392,6 +402,7 @@ bool AppHost::show_wheel(POINT point) {
     const auto input_generation = smk::windows::keyboard_input().generation();
     if (!enabled_ || !smk::windows::keyboard_input().accepts(input_generation)) return false;
     wheel_input_generation_ = input_generation;
+    quick_settings_draft_.reset();
     lock_changed_ = false;
     const auto capacity = static_cast<std::size_t>(settings_.wheel.sector_count - (settings_.wheel.quick_copy ? 1 : 0));
     const auto entries = history_.snapshot_for_wheel(capacity);
@@ -405,10 +416,16 @@ void AppHost::finish_wheel(POINT point) {
     if (!wheel_.visible()) return;
     const auto input_generation = wheel_input_generation_;
     if (!smk::windows::keyboard_input().accepts(input_generation)) { cancel_wheel_no_action(); return; }
+    if (wheel_.is_quick_settings()) {
+        wheel_.hide();
+        (void)commit_quick_settings();
+        return;
+    }
     wheel_.update_pointer(point);
     const auto selection = wheel_.selection();
     wheel_.hide();
-    if (lock_changed_ || !smk::windows::keyboard_input().accepts(input_generation)) return;
+    if (lock_changed_ || !smk::windows::keyboard_input().accepts(input_generation)
+        || (mouse_hook_ && !mouse_hook_->accepts_session(wheel_session_generation_))) return;
     if (const auto* action = std::get_if<smk::core::ExtendedWheelActionSlot>(&selection)) {
         SMK_DIAGNOSTIC_EVENT("extended.selected", std::format(
             L"slot={} mode={} configured={}", action->slot_index, action->mode, action->configured()));
@@ -422,8 +439,90 @@ void AppHost::finish_wheel(POINT point) {
 }
 
 void AppHost::cancel_wheel_no_action() {
+    quick_settings_draft_.reset();
     lock_changed_ = false;
     wheel_.hide_immediately();
+}
+
+void AppHost::handle_wheel_right_click(POINT point) {
+    if (!smk::windows::keyboard_input().accepts(wheel_input_generation_)) {
+        cancel_wheel_no_action();
+        return;
+    }
+    wheel_.update_pointer(point);
+    if (wheel_.is_center_point(point)) {
+        if (wheel_.is_quick_settings()) {
+            if (!commit_quick_settings()) return;
+            (void)return_to_clipboard_wheel();
+        } else {
+            quick_settings_draft_.emplace(settings_);
+            if (!wheel_.show_quick_settings(*quick_settings_draft_)) cancel_wheel_no_action();
+        }
+        return;
+    }
+    if (wheel_.is_quick_settings()) {
+        if (const auto setting = wheel_.precise_quick_setting_at(point); setting && quick_settings_draft_) {
+            quick_settings_draft_->toggle(*setting);
+            if (!wheel_.refresh_quick_settings(*quick_settings_draft_)) cancel_wheel_no_action();
+        }
+        return;
+    }
+    toggle_selected_lock();
+}
+
+bool AppHost::commit_quick_settings() {
+    if (!quick_settings_draft_) return true;
+    const auto may_commit = [this] {
+        return smk::windows::keyboard_input().accepts(wheel_input_generation_)
+            && (!mouse_hook_ || mouse_hook_->accepts_session(wheel_session_generation_));
+    };
+    if (!may_commit()) {
+        cancel_wheel_no_action();
+        return false;
+    }
+    const auto draft = *quick_settings_draft_;
+    const bool changed = draft.has_setting_changes(settings_);
+    const auto previous = settings_;
+    auto accepted = previous;
+    draft.apply_changes_to(accepted);
+    smk::core::normalize_settings(accepted);
+    std::wstring error;
+    if (changed && !settings_store_.save(accepted, error, may_commit)) {
+        // 写入失败时不应用任何开关，也不执行待清空动作；先结束捕获再显示错误。
+        const bool cancelled = !may_commit();
+        if (mouse_hook_) mouse_hook_->cancel_session(wheel_session_generation_);
+        cancel_wheel_no_action();
+        if (!cancelled) MessageBoxW(nullptr, error.c_str(), L"快捷设置保存失败", MB_OK | MB_ICONERROR);
+        return false;
+    }
+    if (!may_commit()) {
+        std::wstring rollback_error;
+        if (changed) {
+            (void)settings_store_.save(previous, rollback_error);
+        }
+        cancel_wheel_no_action();
+        if (!rollback_error.empty()) MessageBoxW(nullptr, rollback_error.c_str(), L"取消快捷设置时恢复失败", MB_OK | MB_ICONERROR);
+        return false;
+    }
+    if (changed) {
+        settings_ = std::move(accepted);
+        clipboard_->set_capture_images(settings_.clipboard.capture_images);
+        clipboard_->set_clean_spreadsheet_plain_text(settings_.clipboard.clean_spreadsheet_plain_text,
+            settings_.clipboard.clean_spreadsheet_line_breaks);
+        settings_window_.synchronize_quick_settings(previous, settings_);
+    }
+    if (draft.clear_history_pending()) history_.clear();
+    quick_settings_draft_.reset();
+    return true;
+}
+
+bool AppHost::return_to_clipboard_wheel() {
+    const auto capacity = static_cast<std::size_t>(settings_.wheel.sector_count - (settings_.wheel.quick_copy ? 1 : 0));
+    const auto entries = history_.snapshot_for_wheel(capacity);
+    const bool shown = wheel_.show_clipboard_slots(smk::core::build_wheel_slots(entries,
+        settings_.wheel.sector_count, settings_.wheel.quick_copy), settings_);
+    if (!shown) cancel_wheel_no_action();
+    return shown;
 }
 
 void AppHost::toggle_selected_lock() {
@@ -507,10 +606,6 @@ std::optional<smk::core::AppSettings> AppHost::save_settings(const smk::core::Ap
 
     settings_ = accepted;
     enabled_ = settings_.mouse.middle_button_capture_enabled;
-    if (mouse_hook_) {
-        mouse_hook_->set_enabled(enabled_);
-        if (enabled_) mouse_hook_->retry_now();
-    }
     clipboard_->set_capture_images(settings_.clipboard.capture_images);
     clipboard_->set_clean_spreadsheet_plain_text(settings_.clipboard.clean_spreadsheet_plain_text,
         settings_.clipboard.clean_spreadsheet_line_breaks);

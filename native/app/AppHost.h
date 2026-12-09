@@ -2,6 +2,7 @@
 
 #include "core/ClipboardHistory.h"
 #include "core/Settings.h"
+#include "core/QuickSettingsWheel.h"
 #include "platform/windows/ClipboardService.h"
 #include "platform/windows/ExtendedActionExecutor.h"
 #include "platform/windows/MouseHook.h"
@@ -39,6 +40,9 @@ private:
     void finish_wheel(POINT point);
     void cancel_wheel_no_action();
     void toggle_selected_lock();
+    void handle_wheel_right_click(POINT point); // 依据右键当时坐标切换轮盘或修改草稿。
+    bool commit_quick_settings(); // 正常退出设置轮盘时统一应用和保存。
+    bool return_to_clipboard_wheel(); // 使用最新配置与历史原位恢复普通轮盘。
     void toggle_enabled();
     void synchronize_input_pause(); // 将输入线程的急停锁存同步到窗口、托盘与配置。
     void show_settings();
@@ -53,6 +57,7 @@ private:
     smk::windows::SingleInstance single_instance_;
     smk::windows::SettingsStore settings_store_;
     smk::core::AppSettings settings_{};
+    std::optional<smk::core::QuickSettingsDraft> quick_settings_draft_; // 本次设置轮盘的待提交状态。
     smk::core::ClipboardHistory history_{8};
     smk::ui::WheelWindow wheel_;
     smk::ui::SettingsWindow settings_window_;
@@ -68,6 +73,7 @@ private:
     bool startup_exit_requested_ = false;
     bool hook_unavailable_notified_ = false;
     smk::windows::InputGeneration wheel_input_generation_ = 0; // 当前轮盘会话的输入代次。
+    std::uint32_t wheel_session_generation_ = 0; // 界面当前正在处理的鼠标会话，正常松开后仍消费已排队点击。
     smk::windows::InputGeneration observed_pause_generation_ = 0; // 已完成界面清理的暂停代次。
 };
 

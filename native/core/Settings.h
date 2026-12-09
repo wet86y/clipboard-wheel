@@ -29,8 +29,8 @@ struct ExtendedWheelSettings {
 };
 
 struct WheelSettings {
-    std::wstring shape = L"circle";
-    int sector_count = 6;
+    std::wstring shape = L"circle"; // 轮盘形状兼容字段，统一归一化为圆形。
+    int sector_count = 6; // 剪贴板轮盘扇区数，有效值为六或八。
     double radius = 180.0;
     double inner_dead_zone_radius = 42.0;
     double opacity = 0.88;
@@ -38,7 +38,7 @@ struct WheelSettings {
     bool animation_enabled = true;
     int max_preview_chars = 32;
     double sector_gap_degrees = 3.0;
-    double sector_gap_pixels = 4.0;
+    double sector_gap_pixels = 4.0; // 旧矩形轮盘的像素间距，保留配置读写兼容。
     double selected_sector_scale = 1.08;
     bool quick_copy = true;
     ExtendedWheelSettings extended_wheel{};

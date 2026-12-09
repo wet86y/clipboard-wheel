@@ -10,6 +10,7 @@
 #include <cmath>
 #include <format>
 #include <mmsystem.h>
+#include <limits>
 #include <numeric>
 #include <shellapi.h>
 #include <utility>
@@ -25,9 +26,7 @@ constexpr double kExtendedMarqueeLeadInMs = 350.0;
 constexpr double kExtendedMarqueeMinimumMs = 1800.0;
 constexpr double kExtendedMarqueePixelsPerSecond = 28.0;
 constexpr float kCircleCornerRadius = 10.0f;
-constexpr float kRectangleCornerRadius = 8.0f;
 constexpr float kImageClipInset = 10.0f;
-constexpr float kRectangleCutoutGap = 5.0f;
 
 D2D1_POINT_2F d2d_point(const smk::core::VisualPoint& point) {
     return D2D1::Point2F(static_cast<float>(point.x), static_cast<float>(point.y));
@@ -75,6 +74,47 @@ std::vector<smk::core::TextLineSlot> build_sector_text_slots(
         if (width >= 24.0) slots.push_back({{(best_start + best_end) / 2.0, y}, width});
     }
     return slots;
+}
+
+// 以完整矩形的边缘和内部采样校验内容，避免只测单行中心而穿过内圈或斜边。
+bool content_rectangle_fits(ID2D1Geometry* geometry, const D2D1_RECT_F& rectangle, float rotation_degrees = 0.0f) {
+    if (!geometry || rectangle.right <= rectangle.left || rectangle.bottom <= rectangle.top) return false;
+    const auto rotation = D2D1::Matrix3x2F::Rotation(rotation_degrees,
+        D2D1::Point2F((rectangle.left + rectangle.right) * 0.5f, (rectangle.top + rectangle.bottom) * 0.5f));
+    for (int row = 0; row <= 4; ++row) {
+        for (int column = 0; column <= 8; ++column) {
+            BOOL inside = FALSE;
+            const auto point = rotation.TransformPoint(D2D1::Point2F(
+                    rectangle.left + (rectangle.right - rectangle.left) * column / 8.0f,
+                    rectangle.top + (rectangle.bottom - rectangle.top) * row / 4.0f));
+            if (FAILED(geometry->FillContainsPoint(point, nullptr, &inside)) || !inside) return false;
+        }
+    }
+    return true;
+}
+
+std::optional<D2D1_RECT_F> find_content_rectangle(ID2D1Geometry* geometry, D2D1_POINT_2F center,
+    float inner, float outer, double angle, float width, float height, float dpi, float margin_dip = 3.0f,
+    float rotation_degrees = 0.0f) {
+    const double radians = angle * 3.14159265358979323846 / 180.0;
+    std::optional<D2D1_RECT_F> result;
+    float best_distance = std::numeric_limits<float>::max();
+    const float preferred = (inner + outer) * 0.5f;
+    const float margin = margin_dip * dpi;
+    const float radial_step = margin_dip < 1.0f ? 0.5f * dpi : std::max(2.0f, 3.0f * dpi);
+    for (float radius = inner; radius <= outer; radius += radial_step) {
+        const float x = center.x + radius * static_cast<float>(std::cos(radians));
+        const float y = center.y + radius * static_cast<float>(std::sin(radians));
+        const auto padded = D2D1::RectF(x - width * 0.5f - margin, y - height * 0.5f - margin,
+            x + width * 0.5f + margin, y + height * 0.5f + margin);
+        const float distance = std::abs(radius - preferred);
+        if (distance < best_distance && content_rectangle_fits(geometry, padded, rotation_degrees)) {
+            result = D2D1::RectF(x - width * 0.5f, y - height * 0.5f,
+                x + width * 0.5f, y + height * 0.5f);
+            best_distance = distance;
+        }
+    }
+    return result;
 }
 }
 
@@ -140,6 +180,9 @@ bool WheelWindow::show(POINT center, std::vector<smk::core::WheelSlot> slots,
     ++visual_generation_;
     center_screen_ = center;
     settings_ = settings;
+    quick_settings_mode_ = false;
+    quick_items_.clear();
+    quick_visual_cache_.clear();
     slots_ = std::move(slots);
     selected_index_ = -1;
     selected_extended_slot_ = -1;
@@ -207,19 +250,7 @@ bool WheelWindow::show(POINT center, std::vector<smk::core::WheelSlot> slots,
     }
     SMK_DIAGNOSTIC_EVENT("wheel.track_init", std::format(L"generation={} count={} minimum=1 maximum=1", visual_generation_, selection_tracks_.size()));
 #if defined(SMK_DIAGNOSTICS)
-    if (settings_.wheel.shape == L"rectangle") {
-        const auto rectangles = smk::core::make_rectangle_slots(
-            {extent / 2.0, extent / 2.0}, settings_.wheel.radius * coordinates_.dpi_scale,
-            static_cast<int>(slots_.size()), settings_.wheel.sector_gap_pixels * coordinates_.dpi_scale);
-        for (std::size_t index = 0; index < rectangles.size(); ++index) {
-            const auto& rect = rectangles[index];
-            SMK_DIAGNOSTIC_EVENT("wheel.geometry", std::format(
-                L"generation={} index={} shape=rectangle left={:.2f} top={:.2f} right={:.2f} bottom={:.2f} scale_origin_x={:.2f} scale_origin_y={:.2f}",
-                visual_generation_, index, rect.left, rect.top, rect.right, rect.bottom,
-                slots_.size() <= 4 ? extent / 2.0 : rect.center().x,
-                slots_.size() <= 4 ? extent / 2.0 : rect.center().y));
-        }
-    } else if (!slots_.empty()) {
+    if (!slots_.empty()) {
         const double step = 360.0 / slots_.size();
         const auto metrics = smk::core::make_concentric_sector_metrics(
             settings_.wheel.inner_dead_zone_radius * coordinates_.dpi_scale,
@@ -266,11 +297,93 @@ bool WheelWindow::show(POINT center, std::vector<smk::core::WheelSlot> slots,
     return true;
 }
 
+void WheelWindow::reset_mode_selection(std::size_t count) {
+    ++visual_generation_;
+    selected_index_ = selected_extended_slot_ = -1;
+    active_extended_direction_ = smk::core::ExtendedDirection::none;
+    selection_scales_.assign(count, 1.0);
+    selection_tracks_.assign(count, {});
+    for (auto& track : selection_tracks_) track.set(1.0);
+    for (auto& track : extended_visibility_tracks_) track.set(0.0);
+    for (auto& track : extended_visibility_scale_tracks_) track.set(0.88);
+    for (auto& track : extended_selection_tracks_) track.set(1.0);
+    std::fill(extended_visibilities_.begin(), extended_visibilities_.end(), 0.0);
+    std::fill(extended_visibility_scales_.begin(), extended_visibility_scales_.end(), 0.88);
+    std::fill(extended_selection_scales_.begin(), extended_selection_scales_.end(), 1.0);
+    selection_started_ms_ = extended_selection_started_ms_ = now_ms();
+}
+
+bool WheelWindow::show_quick_settings(const smk::core::QuickSettingsDraft& draft) {
+    if (!visible()) return false;
+    quick_settings_mode_ = true;
+    quick_items_ = draft.items();
+    reset_mode_selection(quick_items_.size());
+    rebuild_quick_visual_cache();
+    return render_or_fail();
+}
+
+bool WheelWindow::show_clipboard_slots(std::vector<smk::core::WheelSlot> slots,
+    const smk::core::AppSettings& settings) {
+    if (!visible()) return false;
+    quick_settings_mode_ = false;
+    quick_items_.clear();
+    quick_visual_cache_.clear();
+    settings_ = settings;
+    slots_ = std::move(slots);
+    reset_mode_selection(slots_.size());
+    rebuild_image_cache();
+    rebuild_visual_cache();
+    return render_or_fail();
+}
+
+bool WheelWindow::refresh_quick_settings(const smk::core::QuickSettingsDraft& draft) {
+    if (!visible() || !quick_settings_mode_) return false;
+    const auto items = draft.items();
+    if (items.size() != quick_items_.size()) reset_mode_selection(items.size());
+    quick_items_ = items;
+    rebuild_quick_visual_cache();
+    if (animation_active()) ensure_animation_timer();
+    return render_or_fail();
+}
+
+bool WheelWindow::is_center_point(POINT point) const noexcept {
+    return visible() && std::hypot(coordinates_.logical_dx(point.x), coordinates_.logical_dy(point.y))
+        <= std::max(12.0, settings_.wheel.inner_dead_zone_radius);
+}
+
+std::optional<smk::core::QuickSetting> WheelWindow::selected_quick_setting() const noexcept {
+    if (!quick_settings_mode_ || selected_index_ < 0
+        || static_cast<std::size_t>(selected_index_) >= quick_items_.size()) return {};
+    return quick_items_[static_cast<std::size_t>(selected_index_)].setting;
+}
+
+std::optional<smk::core::QuickSetting> WheelWindow::precise_quick_setting_at(POINT point) const noexcept {
+    if (!visible() || !quick_settings_mode_ || is_center_point(point)) return {};
+    const double dx = coordinates_.logical_dx(point.x), dy = coordinates_.logical_dy(point.y);
+    if (std::hypot(dx, dy) > settings_.wheel.radius) return {};
+    const int index = smk::core::hit_test_circle(static_cast<int>(quick_items_.size()),
+        std::max(12.0, settings_.wheel.inner_dead_zone_radius), dx, dy, -1, 0.0);
+    if (index < 0 || static_cast<std::size_t>(index) >= quick_visual_cache_.size()) return {};
+    const auto& cache = quick_visual_cache_[static_cast<std::size_t>(index)];
+    BOOL inside = FALSE;
+    if (!cache.geometry || FAILED(cache.geometry->FillContainsPoint(
+            D2D1::Point2F(static_cast<float>(point.x - window_origin_.x),
+                static_cast<float>(point.y - window_origin_.y)), nullptr, &inside)) || !inside) return {};
+    return quick_items_[static_cast<std::size_t>(index)].setting;
+}
+
 void WheelWindow::update_pointer(POINT screen_point) {
     if (!visible_ || hiding_) return;
     const double dx = coordinates_.logical_dx(screen_point.x);
     const double dy = coordinates_.logical_dy(screen_point.y);
     const double distance = std::hypot(dx, dy);
+    if (quick_settings_mode_) {
+        const int next = distance <= settings_.wheel.radius
+            ? smk::core::hit_test_circle(static_cast<int>(quick_items_.size()),
+                std::max(12.0, settings_.wheel.inner_dead_zone_radius), dx, dy, selected_index_) : -1;
+        update_selection(next, -1, screen_point, dx, dy);
+        return;
+    }
     auto extended_direction = smk::core::ExtendedDirection::none;
     int next_extended = -1;
     if (smk::core::extended_wheel_available(settings_)) {
@@ -381,12 +494,14 @@ void WheelWindow::hide() {
 }
 
 const smk::core::ClipboardEntry* WheelWindow::selected_entry() const noexcept {
+    if (quick_settings_mode_) return nullptr;
     if (selected_index_ < 0 || static_cast<std::size_t>(selected_index_) >= slots_.size()) return nullptr;
     const auto& slot = slots_[static_cast<std::size_t>(selected_index_)];
     return slot.entry ? &*slot.entry : nullptr;
 }
 
 smk::core::WheelSelection WheelWindow::selection() const {
+    if (quick_settings_mode_) return {};
     if (selected_extended_slot_ >= 0 && selected_extended_slot_ < smk::core::kExtendedSlotCount) {
         const auto& slot = settings_.wheel.extended_wheel.slots[static_cast<std::size_t>(selected_extended_slot_)];
         if (slot.configured()) return slot;
@@ -396,6 +511,7 @@ smk::core::WheelSelection WheelWindow::selection() const {
 }
 
 bool WheelWindow::refresh_selected_lock(bool locked) {
+    if (quick_settings_mode_) return false;
     if (selected_index_ < 0 || static_cast<std::size_t>(selected_index_) >= slots_.size()) return false;
     auto& slot = slots_[static_cast<std::size_t>(selected_index_)];
     if (!slot.entry || slot.entry->is_quick_copy) return false;
@@ -405,18 +521,14 @@ bool WheelWindow::refresh_selected_lock(bool locked) {
 }
 
 std::size_t WheelWindow::nontransparent_slot_count_for_testing() const noexcept {
-    if (!dib_pixels_ || surface_width_ == 0 || surface_height_ == 0 || slots_.empty()) return 0;
+    const std::size_t count = quick_settings_mode_ ? quick_items_.size() : slots_.size();
+    if (!dib_pixels_ || surface_width_ == 0 || surface_height_ == 0 || count == 0) return 0;
     const auto* pixels = static_cast<const std::uint8_t*>(dib_pixels_);
     const smk::core::VisualPoint center{surface_width_ / 2.0, surface_height_ / 2.0};
     std::vector<smk::core::VisualPoint> samples;
-    if (settings_.wheel.shape == L"rectangle") {
-        const auto rectangles = smk::core::make_rectangle_slots(center,
-            settings_.wheel.radius * coordinates_.dpi_scale, static_cast<int>(slots_.size()),
-            settings_.wheel.sector_gap_pixels * coordinates_.dpi_scale);
-        for (const auto& rectangle : rectangles) samples.push_back(rectangle.center());
-    } else {
-        const double step = 360.0 / slots_.size();
-        for (std::size_t index = 0; index < slots_.size(); ++index) {
+    {
+        const double step = 360.0 / count;
+        for (std::size_t index = 0; index < count; ++index) {
             const auto geometry = smk::core::make_circle_sector(center,
                 settings_.wheel.inner_dead_zone_radius * coordinates_.dpi_scale,
                 settings_.wheel.radius * coordinates_.dpi_scale,
@@ -427,7 +539,6 @@ std::size_t WheelWindow::nontransparent_slot_count_for_testing() const noexcept 
     std::size_t visible = 0;
     for (std::size_t index = 0; index < samples.size(); ++index) {
         double selection_scale = index < selection_scales_.size() ? selection_scales_[index] : 1.0;
-        if (settings_.wheel.shape == L"rectangle" && slots_.size() > 4) selection_scale = 1.0;
         const double x = center.x + (samples[index].x - center.x) * selection_scale * global_scale_;
         const double y = center.y + (samples[index].y - center.y) * selection_scale * global_scale_;
         const auto pixel_x = static_cast<LONG>(std::lround(x));
@@ -474,6 +585,32 @@ std::size_t WheelWindow::cached_extended_icon_count_for_testing() const noexcept
 bool WheelWindow::extended_slot_has_marquee_for_testing(int slot_index) const noexcept {
     return slot_index >= 0 && static_cast<std::size_t>(slot_index) < extended_visual_cache_.size()
         && extended_visual_cache_[static_cast<std::size_t>(slot_index)].marquee_layout != nullptr;
+}
+
+int WheelWindow::quick_setting_detail_level_for_testing(int index) const noexcept {
+    return index >= 0 && static_cast<std::size_t>(index) < quick_visual_cache_.size()
+        ? quick_visual_cache_[static_cast<std::size_t>(index)].detail_level : 0;
+}
+
+bool WheelWindow::quick_setting_enabled_for_testing(int index) const noexcept {
+    return index >= 0 && static_cast<std::size_t>(index) < quick_items_.size()
+        && quick_items_[static_cast<std::size_t>(index)].enabled;
+}
+
+bool WheelWindow::quick_setting_has_marquee_for_testing(int index) const noexcept {
+    return index >= 0 && static_cast<std::size_t>(index) < quick_visual_cache_.size()
+        && quick_visual_cache_[static_cast<std::size_t>(index)].marquee_layout;
+}
+
+bool WheelWindow::quick_setting_has_name_for_testing(int index) const noexcept {
+    return index >= 0 && static_cast<std::size_t>(index) < quick_visual_cache_.size()
+        && quick_visual_cache_[static_cast<std::size_t>(index)].name_layout;
+}
+
+double WheelWindow::quick_setting_name_width_for_testing(int index) const noexcept {
+    if (index < 0 || static_cast<std::size_t>(index) >= quick_visual_cache_.size()) return 0.0;
+    const auto& viewport = quick_visual_cache_[static_cast<std::size_t>(index)].name_viewport;
+    return (viewport.right - viewport.left) / coordinates_.dpi_scale;
 }
 
 LRESULT CALLBACK WheelWindow::window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
@@ -539,11 +676,13 @@ bool WheelWindow::ensure_surface(UINT width, UINT height) {
 
 void WheelWindow::discard_surface() {
     visual_cache_.clear();
+    quick_visual_cache_.clear();
     extended_visual_cache_.clear();
     image_cache_.clear();
     normal_brush_.Reset(); hover_brush_.Reset(); locked_brush_.Reset(); locked_hover_brush_.Reset();
     quick_copy_brush_.Reset(); empty_brush_.Reset(); center_brush_.Reset(); text_brush_.Reset();
     quick_copy_text_brush_.Reset();
+    quick_on_text_brush_.Reset(); quick_off_text_brush_.Reset();
     extended_normal_brush_.Reset(); extended_configured_brush_.Reset();
     extended_selected_brush_.Reset();
     render_target_.Reset();
@@ -595,6 +734,8 @@ bool WheelWindow::rebuild_brush_cache() {
         && create(parse_color(settings_.theme.muted_text_color), empty_brush_, 0.35f)
         && create(parse_color(settings_.theme.center_color), center_brush_, 0.9f)
         && create(parse_color(settings_.theme.text_color), text_brush_)
+        && create(parse_color(L"#66FF99"), quick_on_text_brush_)
+        && create(parse_color(L"#A0A6AF"), quick_off_text_brush_)
         && create(parse_color(L"#3F6AFF"), quick_copy_text_brush_)
         && create(parse_color(L"#17263A"), extended_normal_brush_)
         && create(parse_color(L"#233A56"), extended_configured_brush_);
@@ -614,6 +755,7 @@ bool WheelWindow::rebuild_brush_cache() {
 }
 
 void WheelWindow::rebuild_visual_cache() {
+    if (quick_settings_mode_) { rebuild_quick_visual_cache(); return; }
     visual_cache_.assign(slots_.size(), {});
     if (!render_target_ || !d2d_factory_ || !dwrite_factory_ || !rebuild_brush_cache()) return;
     const float dpi = static_cast<float>(coordinates_.dpi_scale);
@@ -651,62 +793,7 @@ void WheelWindow::rebuild_visual_cache() {
         if (!cache.text_lines.empty()) render_target_->CreateLayer(nullptr, cache.content_layer.GetAddressOf());
     };
 
-    if (settings_.wheel.shape == L"rectangle") {
-        const float radius = static_cast<float>(settings_.wheel.radius) * dpi;
-        const float dead = effective_dead_zone_radius();
-        const auto rectangles = smk::core::make_rectangle_slots(
-            {center.x, center.y}, radius, static_cast<int>(slots_.size()), 8.0 * dpi);
-        for (std::size_t index = 0; index < visual_cache_.size() && index < rectangles.size(); ++index) {
-            auto& cache = visual_cache_[index];
-            const auto& rectangle = rectangles[index];
-            const D2D1_RECT_F bounds = D2D1::RectF(
-                static_cast<float>(rectangle.left), static_cast<float>(rectangle.top),
-                static_cast<float>(rectangle.right), static_cast<float>(rectangle.bottom));
-            cache.geometry = create_rectangle_sector_geometry(
-                bounds, center, dead + kRectangleCutoutGap * dpi, kRectangleCornerRadius * dpi);
-            cache.selection_origin = slots_.size() <= 4 ? center : d2d_point(rectangle.center());
-            if (!slots_[index].entry || !cache.geometry) continue;
-            const auto& entry = *slots_[index].entry;
-            const double cell_width = rectangle.right - rectangle.left;
-            const double cell_height = rectangle.bottom - rectangle.top;
-            const double text_width = std::max(44.0 * dpi, cell_width - 44.0 * dpi);
-            const double text_height = std::max(32.0 * dpi, cell_height - 48.0 * dpi);
-            if (entry.is_image_content && index < image_cache_.size() && image_cache_[index]) {
-                const float inset = kImageClipInset * dpi;
-                D2D1_RECT_F inset_bounds{bounds.left + inset, bounds.top + inset,
-                    bounds.right - inset, bounds.bottom - inset};
-                if (inset_bounds.right <= inset_bounds.left || inset_bounds.bottom <= inset_bounds.top)
-                    inset_bounds = bounds;
-                cache.image_clip = create_rectangle_sector_geometry(
-                    inset_bounds, center, dead + (kRectangleCutoutGap + kImageClipInset) * dpi,
-                    std::max(0.0f, (kRectangleCornerRadius - kImageClipInset / 2.0f) * dpi));
-                const auto image_size = image_cache_[index]->GetSize();
-                const double maximum_width = text_width * 1.02;
-                const double maximum_height = text_height * 1.02;
-                const double scale = std::min(maximum_width / std::max(1.0f, image_size.width),
-                    maximum_height / std::max(1.0f, image_size.height));
-                const float width = static_cast<float>(image_size.width * scale);
-                const float height = static_cast<float>(image_size.height * scale);
-                const auto cell_center = d2d_point(rectangle.center());
-                cache.image_destination = D2D1::RectF(cell_center.x - width / 2.0f, cell_center.y - height / 2.0f,
-                    cell_center.x + width / 2.0f, cell_center.y + height / 2.0f);
-                cache.has_image_destination = true;
-                render_target_->CreateLayer(nullptr, cache.image_layer.GetAddressOf());
-            } else {
-                const double font_size = (entry.is_quick_copy ? 14.0 : 12.0) * dpi;
-                const double line_height = font_size * 1.25;
-                const std::size_t line_count = std::max<std::size_t>(1,
-                    static_cast<std::size_t>(text_height / line_height));
-                const double width = entry.is_quick_copy ? text_width * 1.18 : text_width;
-                std::vector<smk::core::TextLineSlot> line_slots;
-                line_slots.reserve(line_count);
-                const double top = rectangle.center().y - text_height / 2.0;
-                for (std::size_t line = 0; line < line_count; ++line)
-                    line_slots.push_back({{rectangle.center().x, top + line * line_height + line_height / 2.0}, width});
-                cache_text(cache, entry, line_slots, font_size, line_height);
-            }
-        }
-    } else if (!slots_.empty()) {
+    if (!slots_.empty()) {
         const double step = 360.0 / slots_.size();
         const double raw_inner = settings_.wheel.inner_dead_zone_radius * dpi;
         const double raw_outer = settings_.wheel.radius * dpi;
@@ -761,6 +848,117 @@ void WheelWindow::rebuild_visual_cache() {
         std::count_if(visual_cache_.begin(), visual_cache_.end(), [](const auto& slot) { return slot.has_image_destination; }),
         std::accumulate(visual_cache_.begin(), visual_cache_.end(), std::size_t{0},
             [](std::size_t total, const auto& slot) { return total + slot.text_lines.size(); })));
+}
+
+void WheelWindow::rebuild_quick_visual_cache() {
+    quick_visual_cache_.assign(quick_items_.size(), {});
+    if (!render_target_ || !dwrite_factory_ || quick_items_.empty() || !rebuild_brush_cache()) return;
+    const float dpi = static_cast<float>(coordinates_.dpi_scale);
+    const D2D1_POINT_2F center{surface_width_ / 2.0f, surface_height_ / 2.0f};
+    const double step = 360.0 / quick_items_.size();
+    const auto metrics = smk::core::make_concentric_sector_metrics(
+        std::max(12.0, settings_.wheel.inner_dead_zone_radius) * dpi, settings_.wheel.radius * dpi, step);
+    const float name_height = 18.0f * dpi;
+    const float status_height = 15.0f * dpi;
+    const float icon_size = 24.0f * dpi;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> compact_name_format; // 极窄圆环的紧凑名称字号。
+    if (SUCCEEDED(dwrite_factory_->CreateTextFormat(L"Microsoft YaHei UI", nullptr,
+            DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            10.0f * dpi, L"zh-CN", compact_name_format.GetAddressOf()))) {
+        compact_name_format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        compact_name_format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        compact_name_format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        compact_name_format->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 12.5f * dpi, 10.0f * dpi);
+    }
+    const auto measured_width = [&](std::wstring_view text, IDWriteTextFormat* format) {
+        Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
+        DWRITE_TEXT_METRICS text_metrics{};
+        if (SUCCEEDED(dwrite_factory_->CreateTextLayout(text.data(), static_cast<UINT32>(text.size()),
+                format, 8192.0f * dpi, 64.0f * dpi, layout.GetAddressOf())))
+            (void)layout->GetMetrics(&text_metrics);
+        return text_metrics.widthIncludingTrailingWhitespace;
+    };
+    for (std::size_t index = 0; index < quick_items_.size(); ++index) {
+        const auto& item = quick_items_[index];
+        auto& cache = quick_visual_cache_[index];
+        const double start = -90.0 + index * step;
+        cache.geometry = create_parallel_rounded_sector_geometry(center,
+            static_cast<float>(metrics.inner_radius), static_cast<float>(metrics.outer_radius),
+            static_cast<float>(start), static_cast<float>(start + step),
+            static_cast<float>(metrics.side_inset), kCircleCornerRadius * dpi);
+        if (!cache.geometry) continue;
+        (void)render_target_->CreateLayer(nullptr, cache.content_layer.GetAddressOf());
+        const std::wstring_view status = item.is_action ? (item.enabled ? L"待清空" : L"")
+            : (item.enabled ? L"开启" : L"关闭");
+        float full_name_width = measured_width(item.name, text_format_.Get());
+        IDWriteTextFormat* name_format = text_format_.Get(); // 当前层级采用的名称字体。
+        float actual_name_height = name_height; // 当前名称可见高度。
+        const float full_status_width = measured_width(status, extended_text_format_.Get());
+        const float full_width = std::max({full_name_width + 2.0f * dpi, full_status_width + 2.0f * dpi, icon_size});
+        std::optional<D2D1_RECT_F> content;
+        bool show_icon = false;
+        bool show_status = false;
+        for (int level = 3; level >= 1; --level) {
+            const bool icon = level == 3;
+            const bool state = level >= 2 && !status.empty();
+            const float height = name_height + (icon ? icon_size + 5.0f * dpi : 0.0f)
+                + (state ? status_height + 2.0f * dpi : 0.0f);
+            content = find_content_rectangle(cache.geometry.Get(), center,
+                static_cast<float>(metrics.inner_radius), static_cast<float>(metrics.outer_radius),
+                start + step * 0.5, full_width, height, dpi);
+            if (content) { cache.detail_level = level; show_icon = icon; show_status = state; break; }
+        }
+        if (!content) {
+            // 最后仅为名称寻找可用窗口；保留原字号并让溢出的名称循环滚动。
+            for (float width = std::min(full_width, 180.0f * dpi); width >= 12.0f * dpi; width -= 3.0f * dpi) {
+                content = find_content_rectangle(cache.geometry.Get(), center,
+                    static_cast<float>(metrics.inner_radius), static_cast<float>(metrics.outer_radius),
+                    start + step * 0.5, width, name_height, dpi);
+                if (content) { cache.detail_level = 1; break; }
+            }
+        }
+        if (!content && compact_name_format) {
+            // 极窄圆环沿扇区中间切线排版，为名称保留至少数个汉字的连续宽度。
+            name_format = compact_name_format.Get();
+            actual_name_height = 12.5f * dpi;
+            full_name_width = measured_width(item.name, name_format);
+            float rotation_degrees = static_cast<float>(start + step * 0.5 + 90.0);
+            while (rotation_degrees > 90.0f) rotation_degrees -= 180.0f;
+            while (rotation_degrees < -90.0f) rotation_degrees += 180.0f;
+            for (float width = full_name_width + dpi; width >= 10.0f * dpi; width -= dpi) {
+                content = find_content_rectangle(cache.geometry.Get(), center,
+                    static_cast<float>(metrics.inner_radius), static_cast<float>(metrics.outer_radius),
+                    start + step * 0.5, width, actual_name_height, dpi, 0.25f, rotation_degrees);
+                if (content) { cache.detail_level = 1; cache.name_rotation_degrees = rotation_degrees; break; }
+            }
+        }
+        if (!content) continue;
+        cache.name_rotation_center = D2D1::Point2F((content->left + content->right) * 0.5f,
+            (content->top + content->bottom) * 0.5f);
+        const float middle_x = (content->left + content->right) * 0.5f;
+        float top = content->top;
+        if (show_icon) {
+            cache.icon_bounds = D2D1::RectF(middle_x - icon_size * 0.5f, top, middle_x + icon_size * 0.5f, top + icon_size);
+            top += icon_size + 5.0f * dpi;
+        }
+        cache.name_viewport = D2D1::RectF(content->left, top, content->right, top + actual_name_height);
+        const float viewport_width = content->right - content->left;
+        (void)dwrite_factory_->CreateTextLayout(item.name.data(), static_cast<UINT32>(item.name.size()),
+            name_format, viewport_width, actual_name_height, cache.name_layout.GetAddressOf());
+        if (show_status) {
+            cache.status_origin = D2D1::Point2F(content->left, top + name_height + 2.0f * dpi);
+            (void)dwrite_factory_->CreateTextLayout(status.data(), static_cast<UINT32>(status.size()),
+                extended_text_format_.Get(), viewport_width, status_height, cache.status_layout.GetAddressOf());
+        }
+        if (settings_.wheel.animation_enabled && full_name_width > viewport_width + 0.5f * dpi) {
+            const std::wstring cycle = std::wstring(item.name) + L"   ";
+            const std::wstring repeated = cycle + std::wstring(item.name);
+            cache.marquee_cycle_width = measured_width(cycle, name_format);
+            (void)dwrite_factory_->CreateTextLayout(repeated.c_str(), static_cast<UINT32>(repeated.size()),
+                name_format, 8192.0f * dpi, actual_name_height, cache.marquee_layout.GetAddressOf());
+            if (cache.marquee_layout) cache.marquee_layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        }
+    }
 }
 
 void WheelWindow::rebuild_extended_visual_cache() {
@@ -878,7 +1076,7 @@ bool WheelWindow::render_frame() {
     const D2D1_POINT_2F center{surface_width_ / 2.0f, surface_height_ / 2.0f};
     render_target_->SetTransform(D2D1::Matrix3x2F::Scale(
         D2D1::SizeF(static_cast<float>(global_scale_), static_cast<float>(global_scale_)), center));
-    if (settings_.wheel.shape == L"rectangle") draw_rectangle(); else draw_circle();
+    if (quick_settings_mode_) draw_quick_settings(); else draw_circle();
     render_target_->SetTransform(D2D1::Matrix3x2F::Identity());
     const HRESULT result = render_target_->EndDraw();
     if (result == D2DERR_RECREATE_TARGET) {
@@ -1037,6 +1235,7 @@ void WheelWindow::hide_immediately() {
     if (window_) ShowWindow(window_, SW_HIDE);
     visible_ = false; hiding_ = false; selected_index_ = -1;
     slots_.clear(); image_cache_.clear(); visual_cache_.clear();
+    quick_settings_mode_ = false; quick_items_.clear(); quick_visual_cache_.clear();
     selection_tracks_.clear(); selection_scales_.clear();
     selected_extended_slot_ = -1;
     active_extended_direction_ = smk::core::ExtendedDirection::none;
@@ -1051,6 +1250,9 @@ bool WheelWindow::animation_active() const noexcept {
     };
     if (any_active(selection_tracks_) || any_active(extended_visibility_tracks_)
         || any_active(extended_visibility_scale_tracks_) || any_active(extended_selection_tracks_)) return true;
+    if (quick_settings_mode_) return settings_.wheel.animation_enabled && selected_index_ >= 0
+        && static_cast<std::size_t>(selected_index_) < quick_visual_cache_.size()
+        && quick_visual_cache_[static_cast<std::size_t>(selected_index_)].marquee_layout;
     return settings_.wheel.animation_enabled && selected_extended_slot_ >= 0
         && static_cast<std::size_t>(selected_extended_slot_) < extended_visual_cache_.size()
         && extended_visual_cache_[static_cast<std::size_t>(selected_extended_slot_)].marquee_layout;
@@ -1205,23 +1407,6 @@ Microsoft::WRL::ComPtr<ID2D1PathGeometry> WheelWindow::create_parallel_rounded_s
     return geometry;
 }
 
-Microsoft::WRL::ComPtr<ID2D1PathGeometry> WheelWindow::create_rectangle_sector_geometry(
-    const D2D1_RECT_F& rectangle, D2D1_POINT_2F center, float cutout_radius, float corner_radius) const {
-    Microsoft::WRL::ComPtr<ID2D1RoundedRectangleGeometry> rounded;
-    Microsoft::WRL::ComPtr<ID2D1EllipseGeometry> cutout;
-    Microsoft::WRL::ComPtr<ID2D1PathGeometry> combined;
-    Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
-    if (FAILED(d2d_factory_->CreateRoundedRectangleGeometry(
-            D2D1::RoundedRect(rectangle, corner_radius, corner_radius), rounded.GetAddressOf()))
-        || FAILED(d2d_factory_->CreateEllipseGeometry(
-            D2D1::Ellipse(center, cutout_radius, cutout_radius), cutout.GetAddressOf()))
-        || FAILED(d2d_factory_->CreatePathGeometry(combined.GetAddressOf()))
-        || FAILED(combined->Open(sink.GetAddressOf()))
-        || FAILED(rounded->CombineWithGeometry(cutout.Get(), D2D1_COMBINE_MODE_EXCLUDE, nullptr, sink.Get()))
-        || FAILED(sink->Close())) return {};
-    return combined;
-}
-
 void WheelWindow::draw_circle() {
     const D2D1_POINT_2F center{surface_width_ / 2.0f, surface_height_ / 2.0f};
     const auto global = D2D1::Matrix3x2F::Scale(
@@ -1237,6 +1422,81 @@ void WheelWindow::draw_circle() {
         draw_cached_content(index);
     }
     draw_extended_actions();
+    render_target_->SetTransform(global);
+    draw_center_disk();
+}
+
+void WheelWindow::draw_quick_icon(smk::core::QuickSetting setting, const D2D1_RECT_F& bounds) {
+    const float scale = (bounds.right - bounds.left) / 24.0f;
+    const auto point = [&](float x, float y) { return D2D1::Point2F(bounds.left + x * scale, bounds.top + y * scale); };
+    const auto line = [&](float x1, float y1, float x2, float y2) {
+        render_target_->DrawLine(point(x1, y1), point(x2, y2), text_brush_.Get(), 1.6f * scale);
+    };
+    const auto rectangle = [&](float left, float top, float right, float bottom) {
+        render_target_->DrawRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(point(left, top).x, point(left, top).y, point(right, bottom).x, point(right, bottom).y),
+            1.8f * scale, 1.8f * scale), text_brush_.Get(), 1.6f * scale);
+    };
+    switch (setting) {
+    case smk::core::QuickSetting::quick_copy:
+        rectangle(8, 8, 21, 22); line(3, 17, 3, 3); line(3, 3, 16, 3); break;
+    case smk::core::QuickSetting::capture_images:
+        rectangle(2, 3, 22, 21); line(3, 18, 9, 12); line(9, 12, 13, 16); line(13, 16, 18, 10); line(18, 10, 22, 14);
+        render_target_->DrawEllipse(D2D1::Ellipse(point(8, 8), 1.5f * scale, 1.5f * scale), text_brush_.Get(), 1.4f * scale); break;
+    case smk::core::QuickSetting::clean_spreadsheet_text:
+        line(3, 3, 15, 3); line(9, 3, 9, 16); line(5, 16, 11, 16);
+        line(11, 18, 18, 10); line(18, 10, 23, 15); line(23, 15, 17, 22); line(17, 22, 11, 18); line(14, 15, 20, 20); break;
+    case smk::core::QuickSetting::clean_line_breaks:
+        line(3, 5, 21, 5); line(21, 5, 21, 15); line(21, 15, 7, 15);
+        line(7, 15, 12, 10); line(7, 15, 12, 20); break;
+    case smk::core::QuickSetting::clear_history:
+        line(3, 5, 21, 5); line(9, 2, 15, 2); line(6, 5, 7, 22); line(7, 22, 18, 22);
+        line(18, 22, 19, 5); line(10, 9, 10, 18); line(15, 9, 15, 18); break;
+    }
+}
+
+void WheelWindow::draw_quick_settings() {
+    const D2D1_POINT_2F center{surface_width_ / 2.0f, surface_height_ / 2.0f};
+    const auto global = D2D1::Matrix3x2F::Scale(
+        D2D1::SizeF(static_cast<float>(global_scale_), static_cast<float>(global_scale_)), center);
+    const double now = now_ms();
+    for (std::size_t index = 0; index < quick_visual_cache_.size(); ++index) {
+        const auto& cache = quick_visual_cache_[index];
+        const auto& item = quick_items_[index];
+        if (!cache.geometry) continue;
+        const bool selected = static_cast<int>(index) == selected_index_;
+        const float selected_scale = static_cast<float>(selection_scales_[index]);
+        render_target_->SetTransform(D2D1::Matrix3x2F::Scale(
+            D2D1::SizeF(selected_scale, selected_scale), center) * global);
+        // 仅移除普通选中蓝色；开启或待执行项保留锁定底色及其淡蓝悬停色。
+        ID2D1SolidColorBrush* fill = item.enabled ? (selected ? locked_hover_brush_.Get() : locked_brush_.Get())
+            : normal_brush_.Get();
+        render_target_->FillGeometry(cache.geometry.Get(), fill);
+        render_target_->SetTransform(global);
+        if (cache.content_layer)
+            render_target_->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), cache.geometry.Get()), cache.content_layer.Get());
+        if (cache.detail_level == 3) draw_quick_icon(item.setting, cache.icon_bounds);
+        if (cache.name_layout) {
+            render_target_->SetTransform(D2D1::Matrix3x2F::Rotation(
+                cache.name_rotation_degrees, cache.name_rotation_center) * global);
+            render_target_->PushAxisAlignedClip(cache.name_viewport, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            if (selected && cache.marquee_layout && cache.marquee_cycle_width > 0.0f) {
+                const double elapsed = std::max(0.0, now - selection_started_ms_ - kExtendedMarqueeLeadInMs);
+                const double duration = std::max(kExtendedMarqueeMinimumMs,
+                    cache.marquee_cycle_width / (kExtendedMarqueePixelsPerSecond * coordinates_.dpi_scale) * 1000.0);
+                const float offset = elapsed <= 0.0 ? 0.0f
+                    : static_cast<float>(-cache.marquee_cycle_width * std::fmod(elapsed, duration) / duration);
+                render_target_->DrawTextLayout(D2D1::Point2F(cache.name_viewport.left + offset, cache.name_viewport.top),
+                    cache.marquee_layout.Get(), text_brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            } else render_target_->DrawTextLayout(D2D1::Point2F(cache.name_viewport.left, cache.name_viewport.top),
+                cache.name_layout.Get(), text_brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            render_target_->PopAxisAlignedClip();
+            render_target_->SetTransform(global);
+        }
+        if (cache.status_layout) render_target_->DrawTextLayout(cache.status_origin, cache.status_layout.Get(),
+            item.enabled ? quick_on_text_brush_.Get() : quick_off_text_brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        if (cache.content_layer) render_target_->PopLayer();
+    }
     render_target_->SetTransform(global);
     draw_center_disk();
 }
@@ -1290,30 +1550,18 @@ void WheelWindow::draw_extended_actions() {
     }
 }
 
-void WheelWindow::draw_rectangle() {
-    const D2D1_POINT_2F center{surface_width_ / 2.0f, surface_height_ / 2.0f};
-    const auto global = D2D1::Matrix3x2F::Scale(
-        D2D1::SizeF(static_cast<float>(global_scale_), static_cast<float>(global_scale_)), center);
-    for (std::size_t index = 0; index < visual_cache_.size(); ++index) {
-        const auto& cache = visual_cache_[index];
-        if (!cache.geometry) continue;
-        const float selected_scale = static_cast<float>(selection_scales_[index]);
-        const auto selection = D2D1::Matrix3x2F::Scale(
-            D2D1::SizeF(selected_scale, selected_scale), cache.selection_origin);
-        render_target_->SetTransform(selection * global);
-        render_target_->FillGeometry(cache.geometry.Get(), brush_for_slot(slots_[index], static_cast<int>(index) == selected_index_));
-        render_target_->SetTransform(global);
-        draw_cached_content(index);
-    }
-    render_target_->SetTransform(global);
-    draw_center_disk();
-}
-
 void WheelWindow::draw_center_disk() {
     if (!center_brush_) return;
     const float dead = effective_dead_zone_radius();
     render_target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(surface_width_ / 2.0f, surface_height_ / 2.0f),
         dead, dead), center_brush_.Get());
+    if (dead >= 20.0f * coordinates_.dpi_scale) {
+        const wchar_t* label = quick_settings_mode_ ? L"返回" : L"设置";
+        render_target_->DrawText(label, 2, extended_text_format_.Get(),
+            D2D1::RectF(surface_width_ / 2.0f - dead, surface_height_ / 2.0f - 9.0f * static_cast<float>(coordinates_.dpi_scale),
+                surface_width_ / 2.0f + dead, surface_height_ / 2.0f + 9.0f * static_cast<float>(coordinates_.dpi_scale)),
+            text_brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
 }
 
 void WheelWindow::draw_cached_content(std::size_t index) {
@@ -1346,14 +1594,7 @@ ID2D1SolidColorBrush* WheelWindow::brush_for_slot(
 }
 
 float WheelWindow::effective_dead_zone_radius() const noexcept {
-    const float dpi = static_cast<float>(coordinates_.dpi_scale);
-    const float dead = static_cast<float>(settings_.wheel.inner_dead_zone_radius) * dpi;
-    if (settings_.wheel.shape != L"rectangle" || slots_.size() <= 4) return dead;
-    const float padding = static_cast<float>(settings_.wheel.radius * 0.06) * dpi;
-    const float inner_width = static_cast<float>(surface_width_) - padding * 2.0f - 16.0f * dpi;
-    const float cell_size = inner_width / 3.0f;
-    const float maximum_dead = std::max(dead, cell_size / 2.0f - kRectangleCutoutGap * dpi);
-    return std::min(dead * 1.22f, maximum_dead);
+    return static_cast<float>(std::max(12.0, settings_.wheel.inner_dead_zone_radius) * coordinates_.dpi_scale);
 }
 
 D2D1_COLOR_F WheelWindow::parse_color(const std::wstring& value, float alpha) const noexcept {

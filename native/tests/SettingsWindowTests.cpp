@@ -2,6 +2,7 @@
 #include "platform/windows/ShortcutDropTarget.h"
 
 #include <windows.h>
+#include <windowsx.h>
 #include <commctrl.h>
 #include <ole2.h>
 
@@ -158,9 +159,10 @@ void layout_contract_tests() {
         const auto basic = smk::ui::make_basic_page_layout(chrome.page_viewport.width);
         expect(basic.switches.size() == 5 && basic.content_height >= 542.0,
             "basic settings layout reserves a fifth switch row for spreadsheet text cleaning");
-        expect(inside(basic.card, basic.circle_radio) && inside(basic.card, basic.rectangle_radio)
-            && inside(basic.card, basic.sector_combo),
-            "basic shape controls remain within their card");
+        expect(inside(basic.card, basic.six_sectors_radio) && inside(basic.card, basic.eight_sectors_radio)
+            && basic.six_sectors_radio.y == basic.eight_sectors_radio.y
+            && basic.six_sectors_radio.right() < basic.eight_sectors_radio.x,
+            "六扇区和八扇区单选项同行排列且保留间距");
         for (std::size_t index = 0; index < basic.sliders.size(); ++index)
             expect(inside(basic.card, basic.sliders[index]) && inside(basic.card, basic.values[index]),
                 "basic slider and value panels remain within their card");
@@ -292,9 +294,8 @@ int main() {
         expect(window && IsWindowVisible(window), "settings window becomes visible");
         const auto validate_visible_control_pixels = [&] {
             for (const auto [id, message] : std::array{
-                std::pair{2010, "circle radio is painted before any interaction"},
-                std::pair{2011, "rectangle radio is painted before any interaction"},
-                std::pair{2012, "sector combo is painted before any interaction"},
+                std::pair{2010, "六扇区单选项在交互前完成绘制"},
+                std::pair{2011, "八扇区单选项在交互前完成绘制"},
                 std::pair{2016, "quick-copy switch is painted before any interaction"},
             }) {
                 expect(client_has_drawn_pixels(child_with_id(window, id)), message);
@@ -337,8 +338,7 @@ int main() {
             pump();
         };
         validate_visible_control_pixels();
-        validate_combo_popup(child_with_id(window, 2012), 3,
-            "sector combo exposes all three rows instead of a two-pixel popup");
+        expect(child_with_id(window, 2012) == nullptr, "扇区数量已移除下拉控件");
         expect((GetWindowLongPtrW(window, GWL_STYLE) & WS_CLIPCHILDREN) != 0,
             "settings root excludes child windows from parent painting");
         const auto hover_caption_item = [&](int item) {
@@ -688,21 +688,16 @@ int main() {
                 "重新开启父清洗不会自动恢复子选项");
             click_cleaner(clean_line_breaks);
         }
-        HWND circle_shape = child_with_id(window, 2010);
-        HWND rectangle_shape = child_with_id(window, 2011);
-        HWND sectors = child_with_id(window, 2012);
-        if (circle_shape && rectangle_shape && sectors) {
-            SendMessageW(circle_shape, BM_SETCHECK, BST_UNCHECKED, 0);
-            SendMessageW(rectangle_shape, BM_SETCHECK, BST_CHECKED, 0);
-            SendMessageW(GetParent(rectangle_shape), WM_COMMAND, MAKEWPARAM(2011, BN_CLICKED), reinterpret_cast<LPARAM>(rectangle_shape)); pump();
-            expect(SendMessageW(sectors, CB_GETCOUNT, 0, 0) == 2 && SendMessageW(sectors, CB_GETCURSEL, 0, 0) == 1,
-                "rectangle shape refreshes the 4/8 tiers and defaults to eight");
-            SendMessageW(rectangle_shape, BM_SETCHECK, BST_UNCHECKED, 0);
-            SendMessageW(circle_shape, BM_SETCHECK, BST_CHECKED, 0);
-            SendMessageW(GetParent(circle_shape), WM_COMMAND, MAKEWPARAM(2010, BN_CLICKED), reinterpret_cast<LPARAM>(circle_shape)); pump();
-            expect(SendMessageW(sectors, CB_GETCOUNT, 0, 0) == 3 && SendMessageW(sectors, CB_GETCURSEL, 0, 0) == 1,
-                "circle shape refreshes the 4/6/8 tiers and defaults to six");
-        }
+        const HWND six_sectors = child_with_id(window, 2010);
+        const HWND eight_sectors = child_with_id(window, 2011);
+        expect(six_sectors && eight_sectors && Button_GetCheck(six_sectors) == BST_CHECKED
+            && Button_GetCheck(eight_sectors) == BST_UNCHECKED, "新配置默认选中六扇区");
+        SendMessageW(eight_sectors, BM_CLICK, 0, 0); pump();
+        expect(Button_GetCheck(six_sectors) == BST_UNCHECKED
+            && Button_GetCheck(eight_sectors) == BST_CHECKED, "点击八扇区后与六扇区互斥");
+        SendMessageW(six_sectors, BM_CLICK, 0, 0); pump();
+        expect(Button_GetCheck(six_sectors) == BST_CHECKED
+            && Button_GetCheck(eight_sectors) == BST_UNCHECKED, "再次切换可选回六扇区");
         wchar_t* requested_tab = nullptr;
         std::size_t requested_tab_length = 0;
         if (_wdupenv_s(&requested_tab, &requested_tab_length, L"SMK_SETTINGS_TEST_TAB") == 0 && requested_tab) {
@@ -836,11 +831,29 @@ int main() {
                 SetWindowTextW(slot_name, name.c_str()); pump();
             }
         }
-        expect(SendMessageW(clean_spreadsheet_text, BM_GETCHECK, 0, 0) == BST_CHECKED,
-            "spreadsheet text cleaning switch remains enabled until save");
+        SendMessageW(GetParent(eight_sectors), WM_COMMAND,
+            MAKEWPARAM(2011, BN_CLICKED), reinterpret_cast<LPARAM>(eight_sectors));
+        const HWND capture_images = child_with_id(window, 2017);
+        Button_SetCheck(quick_copy, BST_CHECKED);
+        Button_SetCheck(capture_images, BST_CHECKED);
+        auto quick_settings = model;
+        quick_settings.wheel.quick_copy = false;
+        settings.synchronize_quick_settings(model, quick_settings);
+        expect(Button_GetCheck(quick_copy) == BST_UNCHECKED && Button_GetCheck(capture_images) == BST_CHECKED,
+            "设置轮盘仅改快捷复制时保留窗口未保存的捕图草稿");
+        Button_SetCheck(clean_spreadsheet_text, BST_UNCHECKED);
+        auto cleaning_settings = quick_settings;
+        cleaning_settings.clipboard.clean_spreadsheet_plain_text = true;
+        cleaning_settings.clipboard.clean_spreadsheet_line_breaks = true;
+        settings.synchronize_quick_settings(quick_settings, cleaning_settings);
+        expect(Button_GetCheck(clean_spreadsheet_text) == BST_CHECKED && Button_GetCheck(clean_line_breaks) == BST_CHECKED
+            && IsWindowEnabled(clean_line_breaks), "清洗设置提交时同步父子开关和可用状态");
         SendMessageW(window, WM_COMMAND, MAKEWPARAM(2001, BN_CLICKED), 0); pump();
         expect(saved && !IsWindowVisible(window), "save applies the draft and closes");
         expect(saved_settings.wheel.radius == 250, "save applies the current radius slider value");
+        expect(saved_settings.wheel.sector_count == 8, "设置轮盘同步保留未保存的八扇区选择");
+        expect(!saved_settings.wheel.quick_copy && saved_settings.clipboard.capture_images,
+            "窗口保存同时保留已提交的快捷复制值和未保存的捕图草稿");
         expect(saved_settings.clipboard.clean_spreadsheet_plain_text,
             "save persists the spreadsheet text cleaning switch");
         expect(saved_settings.clipboard.clean_spreadsheet_line_breaks, "保存时同时持久化换行清洗子选项");
@@ -856,6 +869,13 @@ int main() {
         expect(IsWindowEnabled(clean_line_breaks)
             && SendMessageW(clean_line_breaks, BM_GETCHECK, 0, 0) == BST_CHECKED,
             "重新打开已保存配置时恢复父子清洗开关");
+        expect(Button_GetCheck(eight_sectors) == BST_CHECKED, "重新打开时恢复八扇区选择");
+        cleaning_settings = persisted;
+        cleaning_settings.clipboard.clean_spreadsheet_plain_text = false;
+        cleaning_settings.clipboard.clean_spreadsheet_line_breaks = false;
+        settings.synchronize_quick_settings(persisted, cleaning_settings);
+        Button_SetCheck(clean_spreadsheet_text, BST_CHECKED);
+        Button_SetCheck(clean_line_breaks, BST_CHECKED);
         HWND administrator = child_with_id(window, 2019);
         const auto previous_admin = SendMessageW(administrator, BM_GETCHECK, 0, 0);
         SendMessageW(GetParent(administrator), WM_COMMAND,
@@ -864,6 +884,9 @@ int main() {
         expect(IsWindowVisible(window)
             && SendMessageW(administrator, BM_GETCHECK, 0, 0) == previous_admin,
             "failed privilege-mode save keeps the window open and restores the prior switch");
+        expect(Button_GetCheck(clean_spreadsheet_text) == BST_UNCHECKED
+            && Button_GetCheck(clean_line_breaks) == BST_UNCHECKED && !IsWindowEnabled(clean_line_breaks),
+            "窗口保存失败时恢复到设置轮盘最后提交的清洗开关值");
         SendMessageW(window, WM_CLOSE, 0, 0); pump();
         settings.detach_update_controller();
         expect(!update_controller.has_observer(),

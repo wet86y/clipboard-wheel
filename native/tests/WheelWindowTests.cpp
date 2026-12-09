@@ -36,12 +36,6 @@ int environment_integer(const wchar_t* name, int fallback) {
     if (_wdupenv_s(&value, &length, name) != 0 || !value) return fallback;
     const int result = _wtoi(value); free(value); return result;
 }
-std::wstring environment_text(const wchar_t* name, const wchar_t* fallback) {
-    wchar_t* value = nullptr;
-    std::size_t length = 0;
-    if (_wdupenv_s(&value, &length, name) != 0 || !value) return fallback;
-    std::wstring result(value); free(value); return result;
-}
 }
 
 int main() {
@@ -77,7 +71,7 @@ int main() {
         settings.wheel.radius = 120;
         settings.wheel.inner_dead_zone_radius = 30;
         settings.wheel.sector_count = environment_integer(L"SMK_WHEEL_TEST_SECTORS", 6);
-        settings.wheel.shape = environment_text(L"SMK_WHEEL_TEST_SHAPE", L"circle");
+        settings.wheel.shape = L"circle";
         settings.wheel.quick_copy = true;
         smk::core::ClipboardEntry entry;
         entry.id = L"text";
@@ -118,8 +112,34 @@ int main() {
         expect(window && IsWindowVisible(window), "layered wheel becomes visible");
         expect(window && (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_LAYERED), "wheel uses a layered window");
         if (hold > 0) {
+            // 设置轮盘预览入口：仅测试进程使用，不更改用户配置或历史。
+            if (environment_integer(L"SMK_WHEEL_TEST_QUICK_SETTINGS", 0)) {
+                auto preview_settings = settings;
+                preview_settings.wheel.radius = environment_integer(L"SMK_WHEEL_TEST_RADIUS", 180);
+                preview_settings.wheel.inner_dead_zone_radius = environment_integer(L"SMK_WHEEL_TEST_DEAD_ZONE", 42);
+                smk::core::normalize_settings(preview_settings);
+                expect(wheel.show(center, slots, preview_settings), "预览尺寸与普通剪贴板测试样本隔离");
+                pump_for(80);
+                smk::core::QuickSettingsDraft preview(preview_settings);
+                preview.toggle(smk::core::QuickSetting::clean_line_breaks);
+                if (environment_integer(L"SMK_WHEEL_TEST_QUICK_PENDING", 0))
+                    preview.toggle(smk::core::QuickSetting::clear_history);
+                expect(wheel.show_quick_settings(preview), "设置轮盘预览成功显示");
+                const int selected = environment_integer(L"SMK_WHEEL_TEST_QUICK_SELECTED", -1);
+                if (selected >= 0 && selected < 5) {
+                    const double angle = (-90.0 + (selected + 0.5) * 72.0) * 3.14159265358979323846 / 180.0;
+                    const double scale = GetDpiForWindow(window) / 96.0;
+                    const double radius = (preview_settings.wheel.radius + preview_settings.wheel.inner_dead_zone_radius) * 0.5;
+                    wheel.update_pointer(POINT{center.x + static_cast<LONG>(std::lround(std::cos(angle) * radius * scale)),
+                        center.y + static_cast<LONG>(std::lround(std::sin(angle) * radius * scale))});
+                }
+                for (int index = 0; index < 5; ++index)
+                    std::cout << "quick_detail_" << index << '=' << wheel.quick_setting_detail_level_for_testing(index) << '\n';
+            }
             std::cout << "wheel_hwnd=" << reinterpret_cast<std::uintptr_t>(window) << '\n' << std::flush;
             pump_for(static_cast<DWORD>(hold));
+            expect(wheel.show(center, slots, settings), "预览后恢复普通轮盘测试尺寸");
+            pump_for(80);
         }
         wheel.update_pointer(POINT{320, 220});
         expect(wheel.selected_index() == 0, "physical point above center selects sector zero");
@@ -127,8 +147,7 @@ int main() {
         expect(wheel.selected_entry() && wheel.selected_entry()->is_locked,
             "lock refresh updates the visible wheel slot copy");
         wheel.update_pointer(POINT{320, -200});
-        expect(wheel.selected_index() == (settings.wheel.shape == L"circle" ? 0 : -1),
-            "outer-radius behavior matches the selected wheel shape");
+        expect(wheel.selected_index() == 0, "普通轮盘保留超出外缘仍按方向选择的行为");
         wheel.update_pointer(center);
         expect(wheel.selected_index() == -1, "center dead zone cancels selection");
         wheel.hide();
@@ -216,6 +235,76 @@ int main() {
         pump_for(55);
         expect(wheel.active_extended_direction() == smk::core::ExtendedDirection::none,
             "returning inside the main radius hides the extended ring");
+
+        RECT original_bounds{};
+        GetWindowRect(window, &original_bounds);
+        smk::core::QuickSettingsDraft draft(settings);
+        expect(wheel.show_quick_settings(draft), "中心入口可以原位切换到设置轮盘");
+        expect(wheel.is_quick_settings() && wheel.quick_setting_count_for_testing() == 5,
+            "设置轮盘按四个开关和一个动作建立五个扇区");
+        expect(wheel.nontransparent_slot_count_for_testing() == 5, "设置轮盘五个扇区全部绘制");
+        RECT quick_bounds{};
+        GetWindowRect(window, &quick_bounds);
+        expect(EqualRect(&original_bounds, &quick_bounds), "进入设置轮盘保持原中心与窗口尺寸");
+        int detailed_count = 0;
+        for (int index = 0; index < 5; ++index) {
+            const double radians = (-90.0 + (index + 0.5) * 72.0) * 3.14159265358979323846 / 180.0;
+            const POINT setting_point{center.x + static_cast<LONG>(std::lround(std::cos(radians) * 100.0 * wheel_dpi_scale)),
+                center.y + static_cast<LONG>(std::lround(std::sin(radians) * 100.0 * wheel_dpi_scale))};
+            wheel.update_pointer(setting_point);
+            expect(wheel.selected_index() == index && wheel.selected_quick_setting().has_value(),
+                "设置轮盘用五等分命中，不归入主轮盘六区档位");
+            expect(wheel.precise_quick_setting_at(setting_point) == draft.items()[static_cast<std::size_t>(index)].setting,
+                "右键精确命中当前点对应的实际设置扇区");
+            if (wheel.quick_setting_detail_level_for_testing(index) == 3) ++detailed_count;
+        }
+        expect(detailed_count > 0, "空间充足的设置扇区显示图标名称和状态");
+        expect(!wheel.selected_entry() && std::holds_alternative<std::monostate>(wheel.selection()),
+            "设置扇区不会泄漏为剪贴板粘贴或突破动作");
+        expect(!wheel.refresh_selected_lock(true), "设置扇区颜色不修改剪贴板锁定状态");
+        expect(!wheel.precise_quick_setting_at(POINT{center.x, center.y - static_cast<LONG>(100.0 * wheel_dpi_scale)}),
+            "右键位于扇区视觉间隙时不误切换悬停选择的开关");
+        draft.toggle(smk::core::QuickSetting::clean_line_breaks);
+        draft.toggle(smk::core::QuickSetting::clear_history);
+        expect(wheel.refresh_quick_settings(draft), "开关草稿可原位刷新");
+        expect(wheel.quick_setting_enabled_for_testing(2) && wheel.quick_setting_enabled_for_testing(3)
+            && wheel.quick_setting_enabled_for_testing(4), "父子清洗及待清空状态同步显示");
+        wheel.update_pointer(POINT{center.x, center.y - breakout_offset});
+        pump_for(80);
+        expect(wheel.selected_index() == -1 && wheel.selected_extended_slot() == -1
+            && wheel.visible_extended_slot_count_for_testing() == 0,
+            "设置轮盘超出可见外缘不选择设置也不展开突破轮盘");
+        expect(wheel.is_center_point(center), "中心右键入口按真实坐标识别");
+        expect(wheel.show_clipboard_slots(slots, settings) && !wheel.is_quick_settings(),
+            "退出设置轮盘可原位刷新普通轮盘");
+        GetWindowRect(window, &quick_bounds);
+        expect(EqualRect(&original_bounds, &quick_bounds), "返回普通轮盘同样保持窗口尺寸");
+
+        settings.wheel.radius = 80;
+        settings.wheel.inner_dead_zone_radius = 0;
+        settings.wheel.extended_wheel.enabled = false;
+        (void)wheel.show(center, slots, settings);
+        pump_for(80);
+        expect(wheel.show_quick_settings(draft), "最小轮盘尺寸能够显示设置轮盘");
+        expect(wheel.is_center_point(center), "零死区配置仍保留可点击的中心入口");
+        int reduced_count = 0;
+        for (int index = 0; index < 5; ++index)
+            if (wheel.quick_setting_detail_level_for_testing(index) < 3) ++reduced_count;
+        expect(reduced_count > 0 && wheel.nontransparent_slot_count_for_testing() == 5,
+            "最小轮盘按实际空间降级而保持全部扇区可见");
+        settings.wheel.inner_dead_zone_radius = 60;
+        (void)wheel.show(center, slots, settings);
+        expect(wheel.show_quick_settings(draft), "极窄圆环的内容裁剪和布局安全");
+        int compact_marquee_count = 0;
+        for (int index = 0; index < 5; ++index) {
+            expect(wheel.quick_setting_detail_level_for_testing(index) >= 1
+                && wheel.quick_setting_has_name_for_testing(index),
+                "最小半径与最大死区组合下五项均保留可见名称");
+            expect(wheel.quick_setting_name_width_for_testing(index) >= 30.0,
+                "极窄圆环沿切线排版后每项至少具有三个汉字的可读窗口宽度");
+            if (wheel.quick_setting_has_marquee_for_testing(index)) ++compact_marquee_count;
+        }
+        expect(compact_marquee_count > 0, "极窄圆环中溢出的名称仍循环滚动，避免固定裁切内容");
         wheel.hide();
         pump_for(80);
     }

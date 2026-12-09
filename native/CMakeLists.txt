@@ -42,6 +42,7 @@ add_library(super_middle_key_core STATIC
     core/ClipboardHistory.cpp
     core/ExtendedWheel.cpp
     core/PastePolicy.cpp
+    core/QuickSettingsWheel.cpp
     core/Settings.cpp
     core/WheelInteraction.cpp
     core/WheelLayout.cpp

@@ -12,6 +12,14 @@
 
 脚本通过 Visual Studio Installer 定位 MSVC 和 CMake，不要求当前 PowerShell 已加载开发者环境。全部生成文件位于根目录 `build\native`。
 
+## 轮盘与快捷设置
+
+主剪贴板轮盘仅保留圆形六扇区和八扇区，设置页使用横向单选项。中心右键可原位进入设置轮盘，右键编辑四个开关及待清空历史动作，正常退出时统一应用并保存。
+
+`core/QuickSettingsWheel`（快捷设置项目与差量草稿）维护开关联动；`ui/WheelWindow`（轮盘绘制与命中）按实际项目数均分并适配内容；`app/AppHost`（主程序协调）处理进入、提交、返回与异常取消。设置轮盘复用普通轮盘的基础尺寸，不沿用主轮盘的六区、八区数量限制。
+
+具体交互、显示层级、旧配置迁移和测试边界见[设置轮盘设计](../docs/QUICK_SETTINGS_WHEEL_DESIGN.md)，用户操作见[使用说明](../docs/用户使用说明.md)，输入取消约束见[输入复位](../docs/INPUT_RECOVERY.md)。
+
 ## 运行与兼容边界
 
 - 主程序使用 C++20、Win32、Direct2D/DirectWrite、WIC、OLE 和 C++/WinRT，不依赖 .NET 运行时。

@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <sstream>
 #include <string>
 
@@ -50,7 +51,7 @@ void legacy_upgrade_test(const std::filesystem::path& root) {
         " \"settingsVersion\": 2,\n"
         " \"autoStartEnabled\": true,\n"
         " \"runAsAdministratorEnabled\": true,\n"
-        " \"wheel\": {\"shape\": \"rectangle\", \"sectorCount\": 8, \"radius\": 340,"
+        " \"wheel\": {\"shape\": \"rectangle\", \"sectorCount\": 8, \"radius\": 340, \"sectorGapPixels\": 10,"
         " \"quickCopy\": false, \"extendedWheel\": {\"enabled\": true, \"slots\": ["
         " {\"slotIndex\": 4, \"enabled\": true, \"name\": \"Editor\", \"mode\": \"hotkey\","
         " \"hotkey\": \"Ctrl+Alt+E\",},],},},\n"
@@ -67,8 +68,9 @@ void legacy_upgrade_test(const std::filesystem::path& root) {
     expect(settings.settings_version == 4, "legacy settings upgrade to version 4");
     expect(settings.auto_start_enabled && settings.run_as_administrator_enabled,
         "legacy top-level booleans survive upgrade");
-    expect(settings.wheel.shape == L"rectangle" && settings.wheel.sector_count == 8
-        && settings.wheel.radius == 340.0, "legacy wheel settings survive upgrade");
+    expect(settings.wheel.shape == L"circle" && settings.wheel.sector_count == 8
+        && settings.wheel.radius == 340.0 && settings.wheel.sector_gap_pixels == 10.0,
+        "旧矩形八扇区迁为圆形八扇区，保留轮盘尺寸及兼容间距字段");
     expect(settings.wheel.quick_copy, "pre-v3 quick copy migration remains enabled");
     expect(settings.wheel.extended_wheel.enabled
         && settings.wheel.extended_wheel.slots[4].hotkey == L"Ctrl+Alt+E",
@@ -83,6 +85,8 @@ void legacy_upgrade_test(const std::filesystem::path& root) {
     expect(converted.find("\"settingsVersion\"") != std::string::npos
         && converted.find("\"SettingsVersion\"") == std::string::npos,
         "converted settings use canonical lower camel case");
+    expect(converted.find("\"shape\":\"circle\"") != std::string::npos,
+        "旧配置迁移写入圆形形状字段");
     expect(converted.find("\"cleanSpreadsheetPlainText\":false") != std::string::npos,
         "version 4 migration writes the default-off spreadsheet text cleaner");
     expect(!settings.clipboard.clean_spreadsheet_line_breaks
@@ -117,6 +121,28 @@ void future_version_test(const std::filesystem::path& root) {
     expect(read_bytes(current / L"settings.json") == json, "future settings files are not overwritten");
 }
 
+void four_sector_migration_test(const std::filesystem::path& root) {
+    const auto current = root / L"four-sectors";
+    const auto path = current / L"settings.json";
+    smk::windows::SettingsStore store(current);
+    for (const std::string shape : {"rectangle", "circle"}) {
+        const std::string json = "{\"settingsVersion\":4,\"wheel\":{\"shape\":\"" + shape
+            + "\",\"sectorCount\":4,\"radius\":260,\"quickCopy\":false},\"clipboard\":{\"captureImages\":true}}";
+        write_bytes(path, json);
+        const auto settings = store.load();
+        expect(settings.wheel.shape == L"circle" && settings.wheel.sector_count == 6
+            && settings.wheel.radius == 260.0 && !settings.wheel.quick_copy && settings.clipboard.capture_images,
+            "当前版本中的矩形或圆形四扇区加载为圆形六扇区，并保留其余配置");
+        expect(read_bytes(path) == json, "已使用当前配置版本的文件在显式保存时才改写");
+        std::wstring error;
+        expect(store.save(settings, error), "保存迁移后的六扇区配置");
+        const auto saved = read_bytes(path);
+        expect(saved.find("\"shape\":\"circle\"") != std::string::npos
+            && saved.find("\"sectorCount\":6") != std::string::npos,
+            "保存后持久化为圆形六扇区");
+    }
+}
+
 void text_cleaning_roundtrip_test(const std::filesystem::path& root) {
     smk::windows::SettingsStore store(root / L"text-cleaning");
     smk::core::AppSettings settings;
@@ -144,6 +170,23 @@ void failed_write_test(const std::filesystem::path& root) {
     expect(!store.save(settings, error) && !error.empty(), "failed atomic writes return an error");
 }
 
+void cancelled_commit_test(const std::filesystem::path& root) {
+    smk::windows::SettingsStore store(root / L"cancelled-commit");
+    smk::core::AppSettings settings;
+    std::wstring error;
+    expect(store.save(settings, error), "提交取消测试的初始配置保存成功");
+    const auto original = read_bytes(store.path());
+    settings.wheel.quick_copy = !settings.wheel.quick_copy;
+    bool checked = false;
+    expect(!store.save(settings, error, [&] { checked = true; return false; }) && checked,
+        "原子替换前核对会话，取消时不提交临时配置");
+    expect(read_bytes(store.path()) == original, "取消提交逐字保留原有配置文件");
+    expect(std::distance(std::filesystem::directory_iterator(store.path().parent_path()),
+        std::filesystem::directory_iterator{}) == 1, "取消提交清除临时文件");
+    expect(store.save(settings, error, [] { return true; }) && !store.load().wheel.quick_copy,
+        "会话仍有效时可提交并读回快捷开关");
+}
+
 } // namespace
 
 int main() {
@@ -153,8 +196,10 @@ int main() {
     legacy_upgrade_test(root);
     native_pascal_case_test(root);
     future_version_test(root);
+    four_sector_migration_test(root);
     text_cleaning_roundtrip_test(root);
     failed_write_test(root);
+    cancelled_commit_test(root);
     std::error_code ignored;
     if (!failures) std::filesystem::remove_all(root, ignored);
     else std::wcerr << L"Settings test files retained at: " << root << L'\n';

@@ -2,6 +2,7 @@
 
 #include "core/Animation.h"
 #include "core/ExtendedWheel.h"
+#include "core/QuickSettingsWheel.h"
 #include "core/Settings.h"
 #include "core/WheelInteraction.h"
 #include "core/WheelSelection.h"
@@ -15,6 +16,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -28,6 +30,17 @@ public:
     bool create(HINSTANCE instance);
     [[nodiscard]] bool show(POINT center, std::vector<smk::core::WheelSlot> slots,
         const smk::core::AppSettings& settings);
+    // 原位进入设置轮盘，保留当前窗口中心、尺寸和显示缩放。
+    [[nodiscard]] bool show_quick_settings(const smk::core::QuickSettingsDraft& draft);
+    // 原位返回普通轮盘并刷新已生效的历史与配置。
+    [[nodiscard]] bool show_clipboard_slots(std::vector<smk::core::WheelSlot> slots,
+        const smk::core::AppSettings& settings);
+    [[nodiscard]] bool refresh_quick_settings(const smk::core::QuickSettingsDraft& draft);
+    [[nodiscard]] bool is_quick_settings() const noexcept { return quick_settings_mode_; }
+    [[nodiscard]] bool is_center_point(POINT point) const noexcept;
+    [[nodiscard]] std::optional<smk::core::QuickSetting> selected_quick_setting() const noexcept;
+    // 右键使用实际点位精确命中，不沿用悬停时的边界滞后。
+    [[nodiscard]] std::optional<smk::core::QuickSetting> precise_quick_setting_at(POINT point) const noexcept;
     void update_pointer(POINT screen_point);
     void hide();
     void hide_immediately();
@@ -51,6 +64,12 @@ public:
     [[nodiscard]] std::size_t visible_extended_slot_count_for_testing() const noexcept;
     [[nodiscard]] std::size_t cached_extended_icon_count_for_testing() const noexcept;
     [[nodiscard]] bool extended_slot_has_marquee_for_testing(int slot_index) const noexcept;
+    [[nodiscard]] std::size_t quick_setting_count_for_testing() const noexcept { return quick_items_.size(); }
+    [[nodiscard]] int quick_setting_detail_level_for_testing(int index) const noexcept;
+    [[nodiscard]] bool quick_setting_enabled_for_testing(int index) const noexcept;
+    [[nodiscard]] bool quick_setting_has_marquee_for_testing(int index) const noexcept;
+    [[nodiscard]] bool quick_setting_has_name_for_testing(int index) const noexcept;
+    [[nodiscard]] double quick_setting_name_width_for_testing(int index) const noexcept;
     [[nodiscard]] std::uint32_t rendered_frame_count_for_testing() const noexcept { return rendered_frames_; }
 
 private:
@@ -88,6 +107,21 @@ private:
         bool configured = false;
     };
 
+    struct QuickVisualCache { // 设置扇区的几何、分级内容和滚动缓存。
+        Microsoft::WRL::ComPtr<ID2D1Geometry> geometry; // 设置扇区路径。
+        Microsoft::WRL::ComPtr<ID2D1Layer> content_layer; // 内容裁剪层。
+        Microsoft::WRL::ComPtr<IDWriteTextLayout> name_layout; // 名称文字布局。
+        Microsoft::WRL::ComPtr<IDWriteTextLayout> status_layout; // 开关或待执行状态布局。
+        Microsoft::WRL::ComPtr<IDWriteTextLayout> marquee_layout; // 长名称循环布局。
+        D2D1_RECT_F name_viewport{}; // 名称可见区域。
+        D2D1_RECT_F icon_bounds{}; // 图标区域。
+        D2D1_POINT_2F status_origin{}; // 状态文字位置。
+        D2D1_POINT_2F name_rotation_center{}; // 极窄圆环名称的旋转中心。
+        float name_rotation_degrees = 0.0f; // 极窄圆环采用正向切线排版，其余尺寸保持水平。
+        float marquee_cycle_width = 0.0f; // 一个滚动周期的宽度。
+        int detail_level = 0; // 3=图标名称状态，2=名称状态，1=仅名称，0=无可用内容空间。
+    };
+
     static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam);
     LRESULT handle_message(UINT message, WPARAM wparam, LPARAM lparam);
     bool ensure_surface(UINT width, UINT height);
@@ -95,6 +129,8 @@ private:
     void rebuild_image_cache();
     void rebuild_visual_cache();
     void rebuild_extended_visual_cache();
+    void rebuild_quick_visual_cache(); // 按设置数量和实际几何空间生成内容。
+    void reset_mode_selection(std::size_t count); // 清理跨轮盘模式的选择与动画。
     bool rebuild_brush_cache();
     [[nodiscard]] bool render_frame();
     [[nodiscard]] bool render_or_fail();
@@ -118,12 +154,10 @@ private:
     Microsoft::WRL::ComPtr<ID2D1PathGeometry> create_parallel_rounded_sector_geometry(
         D2D1_POINT_2F center, float inner_radius, float outer_radius,
         float start_angle, float end_angle, float side_inset, float corner_radius) const;
-    Microsoft::WRL::ComPtr<ID2D1PathGeometry> create_rectangle_sector_geometry(
-        const D2D1_RECT_F& rectangle, D2D1_POINT_2F center,
-        float cutout_radius, float corner_radius) const;
     void draw_circle();
+    void draw_quick_settings();
+    void draw_quick_icon(smk::core::QuickSetting setting, const D2D1_RECT_F& bounds);
     void draw_extended_actions();
-    void draw_rectangle();
     void draw_center_disk();
     void draw_cached_content(std::size_t index);
     [[nodiscard]] ID2D1SolidColorBrush* brush_for_slot(
@@ -146,6 +180,9 @@ private:
     smk::core::WheelCoordinateSpace coordinates_{};
     smk::core::AppSettings settings_{};
     std::vector<smk::core::WheelSlot> slots_;
+    bool quick_settings_mode_ = false; // 当前是否显示设置轮盘。
+    std::vector<smk::core::QuickSettingItem> quick_items_; // 本次草稿中的可用设置项目。
+    std::vector<QuickVisualCache> quick_visual_cache_; // 设置项目显示缓存。
     std::vector<Microsoft::WRL::ComPtr<ID2D1Bitmap>> image_cache_;
     std::vector<SlotVisualCache> visual_cache_;
     std::vector<ExtendedVisualCache> extended_visual_cache_;
@@ -202,6 +239,8 @@ private:
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> empty_brush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> center_brush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> text_brush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> quick_on_text_brush_; // 开启状态的荧光绿文字。
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> quick_off_text_brush_; // 关闭状态的灰色文字。
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> quick_copy_text_brush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> extended_normal_brush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> extended_configured_brush_;

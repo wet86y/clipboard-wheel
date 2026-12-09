@@ -35,7 +35,7 @@ constexpr wchar_t kClassName[] = L"SuperMiddleKeyNativeSettings";
 constexpr wchar_t kPageClassName[] = L"SuperMiddleKeySettingsPage";
 constexpr wchar_t kPreviewClassName[] = L"SuperMiddleKeySettingsPreview";
 constexpr int kSave = 2001, kClose = 2002, kTab = 2003;
-constexpr int kShapeCircle = 2010, kShapeRectangle = 2011, kSectors = 2012;
+constexpr int kSixSectors = 2010, kEightSectors = 2011; // 六扇区和八扇区单选控件。
 constexpr int kRadius = 2013, kDeadZone = 2014, kOpacity = 2015;
 constexpr int kQuickCopy = 2016, kCaptureImages = 2017, kAutoStart = 2018, kAdministrator = 2019;
 constexpr int kCleanSpreadsheetText = 2020;
@@ -450,8 +450,8 @@ void SettingsWindow::show(const smk::core::AppSettings& settings) {
     SetForegroundWindow(window_);
     redraw_visible_controls();
     SMK_DIAGNOSTIC_EVENT("settings.show", std::format(
-        L"dpi={} shape={} sectors={} width={} height={} work_width={} work_height={}",
-        dpi_, settings_.wheel.shape, settings_.wheel.sector_count,
+        L"dpi={} sectors={} width={} height={} work_width={} work_height={}",
+        dpi_, settings_.wheel.sector_count,
         fitted_width, fitted_height, available_width, available_height));
 }
 
@@ -517,11 +517,10 @@ LRESULT CALLBACK SettingsWindow::radio_subclass_proc(HWND window, UINT message, 
     auto* self = reinterpret_cast<SettingsWindow*>(context);
     if (!self) return DefSubclassProc(window, message, wparam, lparam);
     if (message == WM_ERASEBKGND) return 1;
-    bool* selected = window == self->shape_circle_
-        ? &self->circle_shape_selected_ : &self->rectangle_shape_selected_;
-    if (message == BM_GETCHECK) return *selected ? BST_CHECKED : BST_UNCHECKED;
+    bool& selected = window == self->six_sectors_ ? self->six_sectors_selected_ : self->eight_sectors_selected_;
+    if (message == BM_GETCHECK) return selected ? BST_CHECKED : BST_UNCHECKED;
     if (message == BM_SETCHECK) {
-        *selected = wparam == BST_CHECKED;
+        selected = wparam == BST_CHECKED;
         InvalidateRect(window, nullptr, FALSE);
         return 0;
     }
@@ -765,7 +764,7 @@ LRESULT SettingsWindow::handle_message(UINT message, WPARAM wparam, LPARAM lpara
     case WM_COMMAND: {
         const int id = LOWORD(wparam), notification = HIWORD(wparam);
         if (notification == CBN_SELCHANGE
-            && (id == kSectors || id == kSlotMode || id == kSlotBehavior)
+            && (id == kSlotMode || id == kSlotBehavior)
             && lparam)
             InvalidateRect(reinterpret_cast<HWND>(lparam), nullptr, FALSE);
         if (id >= kTabButtonBase && id < kTabButtonBase + 3 && notification == BN_CLICKED) {
@@ -793,15 +792,11 @@ LRESULT SettingsWindow::handle_message(UINT message, WPARAM wparam, LPARAM lpara
         }
         if (id == kSave) { cancel_hotkey_recording(); save_controls(); return 0; }
         if (id == kClose) { SendMessageW(window_, WM_CLOSE, 0, 0); return 0; }
-        if (id == kShapeCircle || id == kShapeRectangle) {
-            if (!loading_ && notification == BN_CLICKED) {
-                Button_SetCheck(shape_circle_, id == kShapeCircle ? BST_CHECKED : BST_UNCHECKED);
-                Button_SetCheck(shape_rectangle_, id == kShapeRectangle ? BST_CHECKED : BST_UNCHECKED);
-                refresh_sector_items(true);
-            }
-            InvalidateRect(pages_[0], nullptr, FALSE); InvalidateRect(preview_, nullptr, FALSE); return 0;
+        if ((id == kSixSectors || id == kEightSectors) && notification == BN_CLICKED) {
+            select_sector_count(id == kSixSectors ? 6 : 8);
+            InvalidateRect(preview_, nullptr, FALSE);
+            return 0;
         }
-        if (id == kSectors && notification == CBN_SELCHANGE) { InvalidateRect(preview_, nullptr, FALSE); return 0; }
         if (id == kQuickCopy || id == kCaptureImages || id == kCleanSpreadsheetText || id == kCleanLineBreaks
             || id == kAutoStart || id == kAdministrator || id == kExtended) {
             if (id == kCleanLineBreaks && !IsWindowEnabled(clean_line_breaks_)) return 0;
@@ -1008,15 +1003,10 @@ void SettingsWindow::create_controls() {
 
 void SettingsWindow::create_basic_page() {
     HWND page = pages_[0];
-    shape_circle_ = make_control(instance_, page, L"BUTTON", L"圆形", BS_AUTORADIOBUTTON | BS_OWNERDRAW | WS_GROUP | WS_TABSTOP, kShapeCircle);
-    shape_rectangle_ = make_control(instance_, page, L"BUTTON", L"矩形", BS_AUTORADIOBUTTON | BS_OWNERDRAW | WS_TABSTOP, kShapeRectangle);
-    SetWindowSubclass(shape_circle_, radio_subclass_proc, 1, reinterpret_cast<DWORD_PTR>(this));
-    SetWindowSubclass(shape_rectangle_, radio_subclass_proc, 2, reinterpret_cast<DWORD_PTR>(this));
-    sectors_ = make_control(instance_, page, WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_TABSTOP, kSectors);
-    SetWindowTheme(sectors_, L"DarkMode_CFD", nullptr);
-    SetWindowSubclass(sectors_, combo_subclass_proc, 1, reinterpret_cast<DWORD_PTR>(this));
-    SendMessageW(sectors_, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), px(38, dpi_));
-    SendMessageW(sectors_, CB_SETITEMHEIGHT, 0, px(34, dpi_));
+    six_sectors_ = make_control(instance_, page, L"BUTTON", L"6 扇区", BS_OWNERDRAW | WS_GROUP | WS_TABSTOP, kSixSectors);
+    eight_sectors_ = make_control(instance_, page, L"BUTTON", L"8 扇区", BS_OWNERDRAW | WS_TABSTOP, kEightSectors);
+    SetWindowSubclass(six_sectors_, radio_subclass_proc, 1, reinterpret_cast<DWORD_PTR>(this));
+    SetWindowSubclass(eight_sectors_, radio_subclass_proc, 2, reinterpret_cast<DWORD_PTR>(this));
     radius_ = make_control(instance_, page, TRACKBAR_CLASSW, L"", TBS_NOTICKS | WS_TABSTOP, kRadius);
     dead_zone_ = make_control(instance_, page, TRACKBAR_CLASSW, L"", TBS_NOTICKS | WS_TABSTOP, kDeadZone);
     opacity_ = make_control(instance_, page, TRACKBAR_CLASSW, L"", TBS_NOTICKS | WS_TABSTOP, kOpacity);
@@ -1102,7 +1092,7 @@ void SettingsWindow::recreate_font() {
 }
 
 void SettingsWindow::refresh_dpi_metrics() {
-    for (auto combo : {sectors_, slot_mode_, slot_behavior_}) {
+    for (auto combo : {slot_mode_, slot_behavior_}) {
         if (!combo) continue;
         SendMessageW(combo, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), px(38, dpi_));
         SendMessageW(combo, CB_SETITEMHEIGHT, 0, px(34, dpi_));
@@ -1148,9 +1138,8 @@ void SettingsWindow::reposition_page_controls(int index) {
     const double scroll = page_scroll_[static_cast<std::size_t>(index)];
     if (index == 0) {
         const auto value = make_basic_page_layout(chrome_.page_viewport.width);
-        move_control(shape_circle_, value.circle_radio, dpi_, scroll);
-        move_control(shape_rectangle_, value.rectangle_radio, dpi_, scroll);
-        move_combo_control(sectors_, value.sector_combo, dpi_, scroll);
+        move_control(six_sectors_, value.six_sectors_radio, dpi_, scroll);
+        move_control(eight_sectors_, value.eight_sectors_radio, dpi_, scroll);
         const HWND sliders[]{radius_, dead_zone_, opacity_};
         const HWND labels[]{radius_value_, dead_zone_value_, opacity_value_};
         for (std::size_t i = 0; i < 3; ++i) { move_control(sliders[i], value.sliders[i], dpi_, scroll); move_control(labels[i], value.values[i], dpi_, scroll); }
@@ -1235,7 +1224,7 @@ void SettingsWindow::scroll_page(int index, double delta) {
     auto& value = page_scroll_[static_cast<std::size_t>(index)];
     const double next = std::clamp(value + delta, 0.0, maximum);
     if (std::abs(next - value) < 0.1) return;
-    for (const HWND combo : {sectors_, slot_mode_, slot_behavior_})
+    for (const HWND combo : {slot_mode_, slot_behavior_})
         if (combo) SendMessageW(combo, CB_SHOWDROPDOWN, FALSE, 0);
     value = next; reposition_page_controls(index);
 }
@@ -1252,18 +1241,11 @@ double SettingsWindow::page_content_height(int index) const {
 
 void SettingsWindow::load_controls() {
     loading_ = true;
-    Button_SetCheck(shape_rectangle_, settings_.wheel.shape == L"rectangle" ? BST_CHECKED : BST_UNCHECKED);
-    Button_SetCheck(shape_circle_, settings_.wheel.shape == L"rectangle" ? BST_UNCHECKED : BST_CHECKED);
-    refresh_sector_items(false);
+    select_sector_count(smk::core::normalize_sector_count(settings_.wheel.shape, settings_.wheel.sector_count));
     SendMessageW(radius_, TBM_SETPOS, TRUE, static_cast<LPARAM>(std::clamp(settings_.wheel.radius, 80.0, 360.0)));
     SendMessageW(dead_zone_, TBM_SETPOS, TRUE, static_cast<LPARAM>(std::clamp(settings_.wheel.inner_dead_zone_radius, 0.0, 120.0)));
     SendMessageW(opacity_, TBM_SETPOS, TRUE, static_cast<LPARAM>(settings_.wheel.opacity * 100.0));
-    Button_SetCheck(quick_copy_, settings_.wheel.quick_copy ? BST_CHECKED : BST_UNCHECKED);
-    Button_SetCheck(capture_images_, settings_.clipboard.capture_images ? BST_CHECKED : BST_UNCHECKED);
-    Button_SetCheck(clean_spreadsheet_text_,
-        settings_.clipboard.clean_spreadsheet_plain_text ? BST_CHECKED : BST_UNCHECKED);
-    Button_SetCheck(clean_line_breaks_,
-        settings_.clipboard.clean_spreadsheet_line_breaks ? BST_CHECKED : BST_UNCHECKED);
+    load_quick_settings_controls();
     Button_SetCheck(auto_start_, settings_.auto_start_enabled ? BST_CHECKED : BST_UNCHECKED);
     Button_SetCheck(administrator_, settings_.run_as_administrator_enabled ? BST_CHECKED : BST_UNCHECKED);
     Button_SetCheck(extended_enabled_, settings_.wheel.extended_wheel.enabled ? BST_CHECKED : BST_UNCHECKED);
@@ -1272,17 +1254,49 @@ void SettingsWindow::load_controls() {
     SetWindowTextW(admin_status_, L"保存后应用，权限变更时会重新启动程序");
     loading_ = false;
     load_slot(0); update_value_labels();
-    for (auto control : {quick_copy_, capture_images_, clean_spreadsheet_text_, clean_line_breaks_, auto_start_,
-            administrator_, extended_enabled_, about_acceleration_})
+    for (auto control : {auto_start_, administrator_, extended_enabled_, about_acceleration_})
         set_switch_value(control, Button_GetCheck(control) == BST_CHECKED);
     InvalidateRect(preview_, nullptr, FALSE);
 }
 
+void SettingsWindow::synchronize_quick_settings(const smk::core::AppSettings& previous,
+    const smk::core::AppSettings& current) {
+    const bool clean_text = current.clipboard.clean_spreadsheet_plain_text;
+    const bool clean_breaks = clean_text && current.clipboard.clean_spreadsheet_line_breaks;
+    committed_settings_.wheel.quick_copy = current.wheel.quick_copy;
+    committed_settings_.clipboard.capture_images = current.clipboard.capture_images;
+    committed_settings_.clipboard.clean_spreadsheet_plain_text = clean_text;
+    committed_settings_.clipboard.clean_spreadsheet_line_breaks = clean_breaks;
+
+    if (previous.wheel.quick_copy != current.wheel.quick_copy) {
+        settings_.wheel.quick_copy = current.wheel.quick_copy;
+        if (quick_copy_) set_switch_value(quick_copy_, current.wheel.quick_copy);
+    }
+    if (previous.clipboard.capture_images != current.clipboard.capture_images) {
+        settings_.clipboard.capture_images = current.clipboard.capture_images;
+        if (capture_images_) set_switch_value(capture_images_, current.clipboard.capture_images);
+    }
+    if (previous.clipboard.clean_spreadsheet_plain_text != clean_text
+        || previous.clipboard.clean_spreadsheet_line_breaks != clean_breaks) {
+        settings_.clipboard.clean_spreadsheet_plain_text = clean_text;
+        settings_.clipboard.clean_spreadsheet_line_breaks = clean_breaks;
+        if (clean_spreadsheet_text_) {
+            set_switch_value(clean_spreadsheet_text_, clean_text);
+            set_switch_value(clean_line_breaks_, clean_breaks);
+        }
+    }
+}
+
+void SettingsWindow::load_quick_settings_controls() {
+    set_switch_value(quick_copy_, settings_.wheel.quick_copy);
+    set_switch_value(capture_images_, settings_.clipboard.capture_images);
+    set_switch_value(clean_spreadsheet_text_, settings_.clipboard.clean_spreadsheet_plain_text);
+    set_switch_value(clean_line_breaks_, settings_.clipboard.clean_spreadsheet_line_breaks);
+}
+
 void SettingsWindow::save_controls() {
     save_current_slot();
-    settings_.wheel.shape = Button_GetCheck(shape_rectangle_) == BST_CHECKED ? L"rectangle" : L"circle";
-    wchar_t sector[8]{}; GetWindowTextW(sectors_, sector, static_cast<int>(std::size(sector)));
-    settings_.wheel.sector_count = _wtoi(sector);
+    settings_.wheel.sector_count = selected_sector_count();
     settings_.wheel.radius = static_cast<double>(SendMessageW(radius_, TBM_GETPOS, 0, 0));
     settings_.wheel.inner_dead_zone_radius = static_cast<double>(SendMessageW(dead_zone_, TBM_GETPOS, 0, 0));
     settings_.wheel.opacity = SendMessageW(opacity_, TBM_GETPOS, 0, 0) / 100.0;
@@ -1298,8 +1312,8 @@ void SettingsWindow::save_controls() {
     settings_.update.use_acceleration_nodes = Button_GetCheck(about_acceleration_) == BST_CHECKED;
     settings_.wheel.extended_wheel.breakout_buffer_pixels = static_cast<double>(SendMessageW(breakout_, TBM_GETPOS, 0, 0));
     smk::core::normalize_settings(settings_);
-    SMK_DIAGNOSTIC_EVENT("settings.save", std::format(L"shape={} sectors={} radius={} dead={} opacity={:.2f} extended={}",
-        settings_.wheel.shape, settings_.wheel.sector_count, settings_.wheel.radius,
+    SMK_DIAGNOSTIC_EVENT("settings.save", std::format(L"sectors={} radius={} dead={} opacity={:.2f} extended={}",
+        settings_.wheel.sector_count, settings_.wheel.radius,
         settings_.wheel.inner_dead_zone_radius, settings_.wheel.opacity, settings_.wheel.extended_wheel.enabled));
     const auto accepted = save_ ? save_(settings_) : std::optional<smk::core::AppSettings>(settings_);
     if (accepted) {
@@ -1328,25 +1342,13 @@ void SettingsWindow::detach_update_controller() noexcept {
     }
 }
 
-void SettingsWindow::refresh_sector_items(bool reset) {
-    const bool rectangle = Button_GetCheck(shape_rectangle_) == BST_CHECKED;
-    SendMessageW(sectors_, CB_RESETCONTENT, 0, 0);
-    const int circle_values[]{4, 6, 8}, rectangle_values[]{4, 8};
-    const int* values = rectangle ? rectangle_values : circle_values;
-    const int count = rectangle ? 2 : 3;
-    const int requested = reset ? (rectangle ? 8 : 6) : settings_.wheel.sector_count;
-    int selected = 0;
-    for (int index = 0; index < count; ++index) {
-        const auto text = std::to_wstring(values[index]);
-        SendMessageW(sectors_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text.c_str()));
-        if (values[index] == requested) selected = index;
-    }
-    SendMessageW(sectors_, CB_SETCURSEL, selected, 0);
-    if (chrome_.page_viewport.width > 0.0) {
-        const auto layout = make_basic_page_layout(chrome_.page_viewport.width);
-        move_combo_control(sectors_, layout.sector_combo, dpi_, page_scroll_[0]);
-    }
-    InvalidateRect(sectors_, nullptr, TRUE);
+void SettingsWindow::select_sector_count(int count) {
+    Button_SetCheck(six_sectors_, count == 8 ? BST_UNCHECKED : BST_CHECKED);
+    Button_SetCheck(eight_sectors_, count == 8 ? BST_CHECKED : BST_UNCHECKED);
+}
+
+int SettingsWindow::selected_sector_count() const {
+    return Button_GetCheck(eight_sectors_) == BST_CHECKED ? 8 : 6;
 }
 
 void SettingsWindow::update_value_labels() {
@@ -1404,7 +1406,7 @@ void SettingsWindow::advance_switch_animations() {
 void SettingsWindow::draw_owner_control(const DRAWITEMSTRUCT& item) {
     if (item.CtlType == ODT_COMBOBOX) { draw_combo(item); return; }
     if (item.CtlType == ODT_STATIC) { draw_value_panel(item); return; }
-    if (item.hwndItem == shape_circle_ || item.hwndItem == shape_rectangle_) { draw_radio(item); return; }
+    if (item.hwndItem == six_sectors_ || item.hwndItem == eight_sectors_) { draw_radio(item); return; }
     const bool is_switch = std::any_of(switch_animations_.begin(), switch_animations_.end(),
         [&item](const SwitchAnimation& value) { return value.control == item.hwndItem; });
     if (is_switch) draw_switch(item); else draw_button(item);
@@ -1878,12 +1880,7 @@ void SettingsWindow::paint_basic_page(ID2D1RenderTarget* target, const BasicPage
         target->DrawRoundedRectangle(rounded(card, 8, scroll), border_brush_.Get(), 1.0f);
     }
     draw_text(target, section_format_.Get(), text_brush_.Get(), L"轮盘外观", shifted({28, 14, 240, 30}, scroll));
-    draw_text(target, body_format_.Get(), secondary_text_brush_.Get(), L"布局形状", shifted({28, 52, 220, 24}, scroll));
-    draw_text(target, body_format_.Get(), secondary_text_brush_.Get(), L"扇区数量",
-        shifted({layout.sector_combo.x, 52, 220, 24}, scroll));
-    draw_text(target, small_format_.Get(), secondary_text_brush_.Get(),
-        L"圆形支持 4 / 6 / 8 区；矩形支持 4 / 8 区，8 区时中心留空。",
-        shifted({28, 126, layout.card.width - 56, 24}, scroll));
+    draw_text(target, body_format_.Get(), secondary_text_brush_.Get(), L"扇区数量", shifted({28, 52, 220, 24}, scroll));
     const wchar_t* slider_labels[]{L"轮盘大小", L"中心死区半径", L"透明度"};
     for (std::size_t index = 0; index < 3; ++index)
         draw_text(target, body_format_.Get(), text_brush_.Get(), slider_labels[index],
@@ -2208,13 +2205,11 @@ void SettingsWindow::paint_preview() {
             * dpi_transform;
         const double main_inner = configured_dead;
         const double main_outer = configured_radius;
-        const bool rectangle = Button_GetCheck(shape_rectangle_) == BST_CHECKED;
-        wchar_t sector_text[8]{}; GetWindowTextW(sectors_, sector_text, static_cast<int>(std::size(sector_text)));
-        const int count = rectangle ? 6 : std::clamp(_wtoi(sector_text), 4, 8);
+        const int count = selected_sector_count();
         Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> main_brush, main_border_brush;
         Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> configured_brush, empty_brush, center_brush;
-        target->CreateSolidColorBrush(color(0x17233D, rectangle ? .46f : .96f), main_brush.GetAddressOf());
-        target->CreateSolidColorBrush(color(0x496785, rectangle ? .28f : .62f), main_border_brush.GetAddressOf());
+        target->CreateSolidColorBrush(color(0x17233D, .96f), main_brush.GetAddressOf());
+        target->CreateSolidColorBrush(color(0x496785, .62f), main_border_brush.GetAddressOf());
         target->CreateSolidColorBrush(color(0x233A56, .94f), configured_brush.GetAddressOf());
         target->CreateSolidColorBrush(color(0x17263A, .68f), empty_brush.GetAddressOf());
         target->CreateSolidColorBrush(color(0x06101F, .98f), center_brush.GetAddressOf());

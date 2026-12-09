@@ -34,9 +34,8 @@ struct BasicPageLayout {
     UiRect card{}; // 轮盘外观卡片。
     UiRect clipboard_card{}; // 剪贴板功能卡片。
     UiRect startup_card{}; // 启动与权限卡片。
-    UiRect circle_radio{};
-    UiRect rectangle_radio{};
-    UiRect sector_combo{};
+    UiRect six_sectors_radio{}; // 六扇区单选项。
+    UiRect eight_sectors_radio{}; // 八扇区单选项。
     std::array<UiRect, 3> sliders{};
     std::array<UiRect, 3> values{};
     std::array<UiRect, 5> rows{}; // 设置行，绘制与控件共用定位基准。

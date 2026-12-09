@@ -2,6 +2,7 @@
 #include "core/ClipboardHistory.h"
 #include "core/ExtendedWheel.h"
 #include "core/PastePolicy.h"
+#include "core/QuickSettingsWheel.h"
 #include "core/Settings.h"
 #include "core/WheelLayout.h"
 #include "core/WheelInteraction.h"
@@ -13,6 +14,7 @@
 #include <cmath>
 #include <filesystem>
 #include <iostream>
+#include <numbers>
 #include <string>
 
 namespace {
@@ -57,19 +59,133 @@ void settings_tests() {
     for (int index = 0; index < smk::core::kExtendedSlotCount; ++index) {
         expect(settings.wheel.extended_wheel.slots[static_cast<std::size_t>(index)].slot_index == index, "slot indexes normalize");
     }
+    settings.wheel.shape = L"rectangle";
+    settings.wheel.sector_count = 4;
+    smk::core::normalize_settings(settings);
+    expect(settings.wheel.shape == L"circle" && settings.wheel.sector_count == 6,
+        "旧矩形四扇区迁移为圆形六扇区");
+    settings.wheel.shape = L"rectangle";
+    settings.wheel.sector_count = 8;
+    smk::core::normalize_settings(settings);
+    expect(settings.wheel.shape == L"circle" && settings.wheel.sector_count == 8,
+        "旧矩形八扇区迁移为圆形八扇区");
+}
+
+void quick_settings_tests() {
+    using smk::core::QuickSetting;
+    const smk::core::AppSettings initial;
+    smk::core::QuickSettingsDraft draft(initial);
+    expect(!draft.has_setting_changes(initial) && !draft.clear_history_pending(),
+        "新草稿沿用当前设置，清空历史尚未选择");
+
+    const auto items = draft.items();
+    const std::vector<smk::core::QuickSettingItem> expected_items{
+        {QuickSetting::quick_copy, L"快捷复制", false, true},
+        {QuickSetting::capture_images, L"捕获图片", false, false},
+        {QuickSetting::clean_spreadsheet_text, L"表格文本清洗", false, false},
+        {QuickSetting::clean_line_breaks, L"换行清洗", false, false},
+        {QuickSetting::clear_history, L"清空历史", true, false},
+    };
+    expect(items.size() == expected_items.size(), "设置轮盘包含四个开关和一个清空动作");
+    for (std::size_t index = 0; index < items.size() && index < expected_items.size(); ++index) {
+        const auto& item = items[index];
+        const auto& expected = expected_items[index];
+        expect(item.setting == expected.setting && item.name == expected.name
+            && item.is_action == expected.is_action && item.enabled == expected.enabled,
+            "设置项按顺序提供名称、动作类型和当前状态");
+        const double angle = -std::numbers::pi / 2.0 +
+            (static_cast<double>(index) + 0.5) * 2.0 * std::numbers::pi / static_cast<double>(items.size());
+        expect(smk::core::hit_test_circle(static_cast<int>(items.size()), 42.0,
+            100.0 * std::cos(angle), 100.0 * std::sin(angle)) == static_cast<int>(index),
+            "设置轮盘按实际设置项数等分，五个扇区均可命中");
+    }
+
+    draft.toggle(QuickSetting::clear_history);
+    expect(draft.clear_history_pending() && draft.items().back().enabled
+        && !draft.has_setting_changes(initial), "清空历史标记待执行，无需保存设置");
+    draft.toggle(QuickSetting::clear_history);
+    expect(!draft.clear_history_pending() && !draft.items().back().enabled,
+        "再次选择清空历史取消待执行动作");
+    draft.toggle(QuickSetting::quick_copy);
+    draft.toggle(QuickSetting::quick_copy);
+    expect(!draft.has_setting_changes(initial), "再次切换快捷复制恢复原值");
+
+    draft.toggle(QuickSetting::clean_line_breaks);
+    auto current = initial;
+    draft.apply_to(current);
+    expect(current.clipboard.clean_spreadsheet_plain_text && current.clipboard.clean_spreadsheet_line_breaks,
+        "开启换行清洗时自动开启表格文本清洗");
+    draft.toggle(QuickSetting::clean_spreadsheet_text);
+    draft.apply_to(current);
+    expect(!current.clipboard.clean_spreadsheet_plain_text && !current.clipboard.clean_spreadsheet_line_breaks,
+        "关闭表格文本清洗时自动关闭换行清洗");
+    draft.toggle(QuickSetting::clean_spreadsheet_text);
+    draft.apply_to(current);
+    expect(current.clipboard.clean_spreadsheet_plain_text && !current.clipboard.clean_spreadsheet_line_breaks,
+        "重新开启表格文本清洗时保持换行清洗关闭");
+    draft.toggle(QuickSetting::clean_line_breaks);
+    draft.toggle(QuickSetting::clean_line_breaks);
+    draft.apply_to(current);
+    expect(current.clipboard.clean_spreadsheet_plain_text && !current.clipboard.clean_spreadsheet_line_breaks,
+        "关闭换行清洗时保持表格文本清洗开启");
+
+    draft.toggle(QuickSetting::quick_copy);
+    draft.toggle(QuickSetting::capture_images);
+    current.wheel.radius = 260.0;
+    current.wheel.sector_count = 8;
+    current.mouse.middle_button_capture_enabled = false;
+    current.update.use_acceleration_nodes = false;
+    expect(draft.has_setting_changes(current), "提交前识别四项设置中的实际差异");
+    draft.apply_to(current);
+    expect(!current.wheel.quick_copy && current.clipboard.capture_images && !draft.has_setting_changes(current),
+        "合入草稿后快捷复制和捕获图片更新为所选值");
+    expect(current.wheel.radius == 260.0 && current.wheel.sector_count == 8
+        && !current.mouse.middle_button_capture_enabled && !current.update.use_acceleration_nodes,
+        "合入草稿保留其他配置的最新值");
+    expect(initial.wheel.quick_copy && !initial.clipboard.capture_images,
+        "草稿右键操作不直接修改原有设置");
+
+    smk::core::QuickSettingsDraft merge_draft(initial);
+    auto newer = initial;
+    newer.clipboard.capture_images = true;
+    newer.clipboard.clean_spreadsheet_plain_text = true;
+    newer.clipboard.clean_spreadsheet_line_breaks = true;
+    expect(!merge_draft.has_setting_changes(newer), "空草稿不把外部已有更新视为待保存变更");
+    merge_draft.toggle(QuickSetting::capture_images);
+    merge_draft.toggle(QuickSetting::capture_images);
+    merge_draft.toggle(QuickSetting::quick_copy);
+    expect(merge_draft.has_setting_changes(newer), "提交前对比合并后的快捷复制状态");
+    merge_draft.apply_changes_to(newer);
+    expect(!newer.wheel.quick_copy && newer.clipboard.capture_images
+        && newer.clipboard.clean_spreadsheet_plain_text && newer.clipboard.clean_spreadsheet_line_breaks,
+        "保留其他入口已提交的捕图和清洗设置，包括切换后恢复初值的项目");
+    expect(!merge_draft.has_setting_changes(newer), "相同值已经保存时无需重复写盘");
+
+    auto clean_initial = initial;
+    clean_initial.clipboard.clean_spreadsheet_plain_text = true;
+    clean_initial.clipboard.clean_spreadsheet_line_breaks = true;
+    smk::core::QuickSettingsDraft clean_draft(clean_initial);
+    clean_draft.toggle(QuickSetting::clean_line_breaks);
+    auto clean_newer = initial;
+    expect(clean_draft.has_setting_changes(clean_newer), "清洗组的父项差异也需要提交");
+    clean_draft.apply_changes_to(clean_newer);
+    expect(clean_newer.clipboard.clean_spreadsheet_plain_text && !clean_newer.clipboard.clean_spreadsheet_line_breaks,
+        "换行设置发生变化时，表格文本清洗和换行清洗按组保存");
 }
 
 void layout_tests() {
-    expect(smk::core::normalize_sector_count(L"circle", 5) == 4, "circle ties choose first tier like managed OrderBy");
-    expect(smk::core::normalize_sector_count(L"rectangle", 7) == 8, "rectangle count snaps to eight");
-    expect(smk::core::sector_index_from_point(L"circle", 4, 180, 42, 0, 0) == -1, "dead zone cancels selection");
-    expect(smk::core::sector_index_from_point(L"circle", 4, 180, 42, 0, -100) == 0, "top maps to first circle sector");
-    expect(smk::core::sector_index_from_point(L"circle", 4, 180, 42, 1000, 0) == 1, "circle keeps direction beyond outer radius");
-    expect(smk::core::sector_index_from_point(L"rectangle", 4, 180, 42, 100, -100) == 0, "top right maps to first rectangle cell");
-    expect(smk::core::sector_index_from_point(L"rectangle", 4, 180, 42, -100, -100) == 3, "four-cell rectangle proceeds clockwise");
-    expect(smk::core::sector_index_from_point(L"rectangle", 4, 180, 42, -180, -180) == 3, "rectangle corners are not clipped by a circular radius");
-    expect(smk::core::sector_index_from_point(L"rectangle", 8, 180, 42, 0, -150) == 0, "eight-cell rectangle starts at top center");
-    expect(smk::core::sector_index_from_point(L"rectangle", 8, 180, 42, 150, 0) == 2, "eight-cell rectangle proceeds clockwise");
+    expect(smk::core::normalize_sector_count(L"circle", 5) == 6, "历史轮盘最小档位为六扇区");
+    expect(smk::core::normalize_sector_count(L"rectangle", 8) == 8, "旧八扇区数量保持为八");
+    expect(smk::core::sector_index_from_point(L"circle", 6, 180, 42, 0, 0) == -1, "圆形死区取消选中");
+    expect(smk::core::sector_index_from_point(L"circle", 6, 180, 42, 0, -100) == 0, "圆形上方向映射为首个扇区");
+    expect(smk::core::sector_index_from_point(L"circle", 6, 180, 42, 1000, 0) == 1, "圆形历史轮盘在外半径之外保留方向选择");
+    expect(smk::core::sector_index_from_point(L"rectangle", 4, 180, 42, -100, -100) == 5,
+        "旧矩形四扇区的布局入口按圆形六扇区命中");
+    expect(smk::core::rectangle_slot_from_point(100, -100, 180, 42, 4) == 0, "top right maps to first rectangle cell");
+    expect(smk::core::rectangle_slot_from_point(-100, -100, 180, 42, 4) == 3, "four-cell rectangle proceeds clockwise");
+    expect(smk::core::rectangle_slot_from_point(-180, -180, 180, 42, 4) == 3, "rectangle corners are not clipped by a circular radius");
+    expect(smk::core::rectangle_slot_from_point(0, -150, 180, 42, 8) == 0, "eight-cell rectangle starts at top center");
+    expect(smk::core::rectangle_slot_from_point(150, 0, 180, 42, 8) == 2, "eight-cell rectangle proceeds clockwise");
     expect(smk::core::hit_test_circle(8, 42, 0, -100) == 0, "eight-sector top starts sector zero");
     expect(smk::core::hit_test_circle(8, 42, 100, 0) == 2, "eight-sector right maps clockwise");
     const double boundary = 100.0 * 0.41421356237;
@@ -337,6 +453,7 @@ int main() {
     expect(smk::updater::production_update_ui_enabled,
         "production native builds expose the updater UI");
     settings_tests();
+    quick_settings_tests();
     layout_tests();
     animation_tests();
     history_tests();

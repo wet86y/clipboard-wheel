@@ -387,7 +387,90 @@ void test_tray_recovery() {
 }
 }
 
+void test_click_point_ordering() {
+    using namespace smk::windows;
+    MouseClickPointQueue points;
+    expect(points.push(MouseHookEvent::middle_down, 1, {100, 200})
+        && points.push(MouseHookEvent::right_down, 1, {120, 200})
+        && points.push(MouseHookEvent::right_down, 1, {240, 210})
+        && points.push(MouseHookEvent::middle_up, 1, {240, 210}),
+        "连续点击及松开事件可以按顺序排队");
+    expect(!points.take(MouseHookEvent::right_down, 1), "不能越过尚未处理的中键按下事件");
+    auto point = points.take(MouseHookEvent::middle_down, 1);
+    expect(point && point->x == 100 && point->y == 200, "中键唤出保留原始中心");
+    point = points.take(MouseHookEvent::right_down, 1);
+    expect(point && point->x == 120, "第一次右键保留中心入口坐标");
+    point = points.take(MouseHookEvent::right_down, 1);
+    expect(point && point->x == 240, "第二次右键保留独立扇区坐标");
+    expect(!points.take(MouseHookEvent::middle_up, 2), "不同会话不能消费旧代次的松开");
+    expect(points.take(MouseHookEvent::middle_up, 1).has_value(), "已排队右键之后仍能处理同会话松开");
+    for (std::size_t index = 0; index < MouseClickPointQueue::capacity; ++index)
+        expect(points.push(MouseHookEvent::right_down, 3, {static_cast<LONG>(index), 0}), "有界队列可填满");
+    expect(!points.push(MouseHookEvent::right_down, 3, {999, 0}), "队列已满时拒绝覆盖既有点击");
+    points.undo_last_push();
+    expect(points.push(MouseHookEvent::middle_up, 3, {999, 0}), "投递失败回滚后容量可复用");
+    for (std::size_t index = 0; index + 1 < MouseClickPointQueue::capacity; ++index) {
+        point = points.take(MouseHookEvent::right_down, 3);
+        expect(point && point->x == static_cast<LONG>(index), "队列绕回后仍保持逐次顺序");
+    }
+    point = points.take(MouseHookEvent::middle_up, 3);
+    expect(point && point->x == 999, "回滚投递不会留下孤立事件");
+}
+
+void test_queued_session_invalidation() {
+    using namespace smk::windows;
+    const auto ready = [](MouseInputSafetyState& state) {
+        state.note_hook_available(true);
+        state.note_heartbeat(100);
+        state.note_heartbeat(200);
+        (void)state.poll(PhysicalButtonState::up, true, 200);
+    };
+    MouseInputSafetyState state;
+    ready(state);
+    const auto down = state.handle(WM_MBUTTONDOWN, true, 210);
+    const auto click = state.handle(WM_RBUTTONDOWN, true, 220);
+    (void)state.handle(WM_RBUTTONUP, true, 230);
+    const auto up = state.handle(WM_MBUTTONUP, true, 240);
+    expect(down.dispatch && click.dispatch && up.dispatch && down.generation == up.generation
+        && state.invalidated_generation() == 0,
+        "正常松开保留此前已排队的右键和退出事件");
+    const auto next = state.handle(WM_MBUTTONDOWN, true, 250);
+    expect(next.dispatch && next.generation != up.generation && state.invalidated_generation() == 0,
+        "正常重开不会作废前一会话尚未处理的提交");
+    const auto cancelled = state.suspend();
+    expect(cancelled.dispatch && state.invalidated_generation() == next.generation,
+        "权限或休眠等异常取消同步作废所有此前尚未提交的会话");
+
+    MouseInputSafetyState failed_release;
+    ready(failed_release);
+    (void)failed_release.handle(WM_MBUTTONDOWN, true, 210);
+    const auto release = failed_release.handle(WM_MBUTTONUP, true, 220);
+    const auto failure = failed_release.dispatch_failed(WM_MBUTTONUP);
+    expect(release.dispatch && failure.dispatch && failure.event == MouseHookEvent::cancel
+        && failed_release.invalidated_generation() == release.generation,
+        "松开消息投递失败仍发布取消标志，界面定时检查可以结束轮盘");
+
+    MouseInputSafetyState timeout;
+    ready(timeout);
+    const auto timed_down = timeout.handle(WM_MBUTTONDOWN, true, 210);
+    timeout.note_heartbeat(15210);
+    const auto timed_cancel = timeout.poll(PhysicalButtonState::down, false, 15210);
+    expect(timed_cancel.dispatch && timeout.invalidated_generation() == timed_down.generation,
+        "超时取消作废已排队但尚未生效的设置修改");
+
+    MouseInputSafetyState recovering;
+    ready(recovering);
+    const auto recovering_down = recovering.handle(WM_MBUTTONDOWN, true, 210);
+    recovering.resume();
+    const auto recovering_up = recovering.handle(WM_MBUTTONUP, true, 220);
+    expect(recovering_up.suppress && recovering_up.dispatch && recovering_up.event == MouseHookEvent::cancel
+        && recovering.invalidated_generation() == recovering_down.generation,
+        "界面健康状态恢复中松开已接管中键时显式取消，不留下轮盘草稿");
+}
+
 int main() {
+    test_click_point_ordering();
+    test_queued_session_invalidation();
     test_keyboard_releases();
     test_emergency_during_chord();
     test_reset_key_detection();
