@@ -28,7 +28,15 @@ struct ImageClipboardPayload {
     [[nodiscard]] bool valid() const noexcept { return !png.empty() && width > 0 && height > 0; }
 };
 
-[[nodiscard]] std::optional<ImageClipboardPayload> read_image_payload(IDataObject* data);
+struct ImageReadDiagnostics {
+    bool image_format_available = false; // 来源声明或成功返回了可供尝试的图片格式。
+    bool retryable_failure = false; // 本次读取出现了可进行有限重试的暂时错误。
+    HRESULT last_result = S_OK; // 最后一次有诊断价值的失败码，无失败时为 S_OK（成功）。
+};
+
+[[nodiscard]] bool is_retryable_clipboard_error(HRESULT result) noexcept;
+[[nodiscard]] std::optional<ImageClipboardPayload> read_image_payload(
+    IDataObject* data, ImageReadDiagnostics* diagnostics = nullptr);
 [[nodiscard]] std::optional<ImageClipboardPayload> normalize_png_payload(const std::vector<std::uint8_t>& png);
 [[nodiscard]] std::optional<ImageClipboardPayload> normalize_bgra_payload(
     UINT width, UINT height, const std::vector<std::uint8_t>& pixels);

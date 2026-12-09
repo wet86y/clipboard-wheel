@@ -1,4 +1,5 @@
 #include "platform/windows/ImageClipboardPayload.h"
+#include "platform/windows/DiagnosticLog.h"
 #include "platform/windows/NativeClipboardPayload.h"
 
 #include <bcrypt.h>
@@ -9,19 +10,60 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <cwchar>
 #include <limits>
+#include <new>
 
 namespace smk::windows {
 namespace {
 using Microsoft::WRL::ComPtr;
 constexpr DWORD kBiAlphaBitfields = 6;
+constexpr HRESULT kImageByteBudgetExceeded = HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE);
 
-ComPtr<IWICImagingFactory> wic_factory() {
-    ComPtr<IWICImagingFactory> factory;
-    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory2, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(factory.GetAddressOf()))))
-        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory1, nullptr, CLSCTX_INPROC_SERVER,
-                IID_PPV_ARGS(factory.GetAddressOf())))) return {};
-    return factory;
+HRESULT wic_factory(ComPtr<IWICImagingFactory>& factory) {
+    const HRESULT newer = CoCreateInstance(CLSID_WICImagingFactory2, nullptr, CLSCTX_INPROC_SERVER,
+        IID_PPV_ARGS(factory.GetAddressOf()));
+    if (SUCCEEDED(newer)) return newer;
+    const HRESULT older = CoCreateInstance(CLSID_WICImagingFactory1, nullptr, CLSCTX_INPROC_SERVER,
+        IID_PPV_ARGS(factory.ReleaseAndGetAddressOf()));
+    return FAILED(older) && !is_retryable_clipboard_error(older) && is_retryable_clipboard_error(newer)
+        ? newer : older;
+}
+
+HRESULT last_win32_error_or(HRESULT fallback) noexcept {
+    const DWORD error = GetLastError();
+    return error == ERROR_SUCCESS ? fallback : HRESULT_FROM_WIN32(error);
+}
+
+void log_image_read_failure([[maybe_unused]] const wchar_t* stage, [[maybe_unused]] CLIPFORMAT format,
+    [[maybe_unused]] HRESULT result) noexcept {
+#if defined(SMK_DIAGNOSTICS)
+    wchar_t details[100]{};
+    const int length = std::swprintf(details, std::size(details), L"stage=%ls format=%u hr=0x%08lX",
+        stage, static_cast<unsigned int>(format), static_cast<unsigned long>(result));
+    if (length > 0) SMK_DIAGNOSTIC_EVENT("clipboard.image_read_failed", details);
+#endif
+}
+
+struct ClipboardMedium {
+    STGMEDIUM value{}; // 成功取数后拥有的 OLE（对象链接与嵌入）传输介质。
+    bool acquired = false; // GetData（取数）成功后由调用方释放介质。
+    ~ClipboardMedium() { if (acquired) ReleaseStgMedium(&value); }
+};
+
+struct LockedGlobal {
+    HGLOBAL handle; // 通过 GlobalLock（锁定全局内存）取得访问权的句柄。
+    ~LockedGlobal() { GlobalUnlock(handle); }
+};
+
+struct ScopedBitmap {
+    HBITMAP handle; // 本次转换创建并拥有的 GDI（图形设备接口）位图。
+    ~ScopedBitmap() { if (handle) DeleteObject(handle); }
+};
+
+bool is_unsupported_image_format(HRESULT result) noexcept {
+    return result == DV_E_FORMATETC || result == DV_E_TYMED || result == DV_E_CLIPFORMAT
+        || result == DV_E_DVASPECT || result == DV_E_LINDEX || result == E_NOTIMPL;
 }
 
 std::wstring hash_bytes(const std::vector<std::uint8_t>& bytes) {
@@ -47,68 +89,102 @@ bool valid_dimensions(UINT width, UINT height) {
     return width > 0 && height > 0 && static_cast<std::uint64_t>(width) * height <= ImageClipboardPayload::kMaxPixels;
 }
 
-std::vector<std::uint8_t> stream_bytes(IStream* stream) {
-    if (!stream) return {};
-    LARGE_INTEGER zero{}; (void)stream->Seek(zero, STREAM_SEEK_SET, nullptr);
-    std::vector<std::uint8_t> result;
+HRESULT stream_bytes(IStream* stream, std::vector<std::uint8_t>& result) {
+    if (!stream) return E_POINTER;
+    LARGE_INTEGER zero{};
+    const HRESULT seek_status = stream->Seek(zero, STREAM_SEEK_SET, nullptr);
+    if (is_retryable_clipboard_error(seek_status)) return seek_status;
     STATSTG stat{};
     if (SUCCEEDED(stream->Stat(&stat, STATFLAG_NONAME)) && stat.cbSize.QuadPart > 0) {
-        if (stat.cbSize.QuadPart > static_cast<LONGLONG>(ImageClipboardPayload::kMaxEncodedBytes)) return {};
+        if (stat.cbSize.QuadPart > ImageClipboardPayload::kMaxEncodedBytes) return kImageByteBudgetExceeded;
         result.reserve(static_cast<std::size_t>(stat.cbSize.QuadPart));
     }
     std::vector<std::uint8_t> buffer(64U * 1024U);
     for (;;) {
         ULONG read = 0;
         const HRESULT status = stream->Read(buffer.data(), static_cast<ULONG>(buffer.size()), &read);
-        if (FAILED(status) || result.size() + read > ImageClipboardPayload::kMaxEncodedBytes) return {};
+        if (FAILED(status)) return status;
+        if (read > buffer.size()) return WINCODEC_ERR_BADIMAGE;
+        if (result.size() + read > ImageClipboardPayload::kMaxEncodedBytes) return kImageByteBudgetExceeded;
         result.insert(result.end(), buffer.begin(), buffer.begin() + read);
         if (status == S_FALSE || read == 0) break;
     }
+    return result.empty() ? WINCODEC_ERR_BADIMAGE : S_OK;
+}
+
+HRESULT global_bytes(HGLOBAL global, std::vector<std::uint8_t>& result,
+    std::size_t maximum = ImageClipboardPayload::kMaxEncodedBytes) {
+    if (!global) return E_POINTER;
+    SetLastError(ERROR_SUCCESS);
+    const SIZE_T size = GlobalSize(global);
+    if (!size) return last_win32_error_or(WINCODEC_ERR_BADIMAGE);
+    if (size > maximum) return kImageByteBudgetExceeded;
+    SetLastError(ERROR_SUCCESS);
+    const auto* memory = static_cast<const std::uint8_t*>(GlobalLock(global));
+    if (!memory) return last_win32_error_or(WINCODEC_ERR_BADIMAGE);
+    const LockedGlobal locked{global};
+    result.assign(memory, memory + size);
+    return S_OK;
+}
+
+HRESULT medium_bytes(const STGMEDIUM& medium, std::vector<std::uint8_t>& result) {
+    if (medium.tymed == TYMED_HGLOBAL) return global_bytes(medium.hGlobal, result);
+    if (medium.tymed == TYMED_ISTREAM) return stream_bytes(medium.pstm, result);
+    return DV_E_TYMED;
+}
+
+HRESULT decode_encoded(const std::vector<std::uint8_t>& encoded,
+    UINT& width, UINT& height, std::vector<std::uint8_t>& pixels) {
+    if (encoded.empty()) return WINCODEC_ERR_BADIMAGE;
+    if (encoded.size() > ImageClipboardPayload::kMaxEncodedBytes) return kImageByteBudgetExceeded;
+    ComPtr<IWICImagingFactory> factory;
+    ComPtr<IWICStream> stream;
+    ComPtr<IWICBitmapDecoder> decoder;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    ComPtr<IWICFormatConverter> converter;
+    HRESULT result = wic_factory(factory);
+    if (FAILED(result)
+        || FAILED(result = factory->CreateStream(stream.GetAddressOf()))
+        || FAILED(result = stream->InitializeFromMemory(const_cast<BYTE*>(encoded.data()), static_cast<DWORD>(encoded.size())))
+        || FAILED(result = factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnLoad, decoder.GetAddressOf()))
+        || FAILED(result = decoder->GetFrame(0, frame.GetAddressOf()))
+        || FAILED(result = frame->GetSize(&width, &height))) return result;
+    if (!valid_dimensions(width, height)) return WINCODEC_ERR_IMAGESIZEOUTOFRANGE;
+    if (FAILED(result = factory->CreateFormatConverter(converter.GetAddressOf()))
+        || FAILED(result = converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppBGRA,
+            WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom))) return result;
+    pixels.resize(static_cast<std::size_t>(width) * height * 4);
+    return converter->CopyPixels(nullptr, width * 4, static_cast<UINT>(pixels.size()), pixels.data());
+}
+
+HRESULT decode_bitmap(HBITMAP bitmap, UINT& width, UINT& height, std::vector<std::uint8_t>& pixels) {
+    if (!bitmap) return E_POINTER;
+    BITMAP details{};
+    SetLastError(ERROR_SUCCESS);
+    if (!GetObjectW(bitmap, sizeof(details), &details)) return last_win32_error_or(WINCODEC_ERR_BADIMAGE);
+    width = static_cast<UINT>(std::abs(static_cast<std::int64_t>(details.bmWidth)));
+    height = static_cast<UINT>(std::abs(static_cast<std::int64_t>(details.bmHeight)));
+    if (!valid_dimensions(width, height)) return WINCODEC_ERR_IMAGESIZEOUTOFRANGE;
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = static_cast<LONG>(width);
+    info.bmiHeader.biHeight = -static_cast<LONG>(height);
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    pixels.resize(static_cast<std::size_t>(width) * height * 4);
+    SetLastError(ERROR_SUCCESS);
+    HDC dc = GetDC(nullptr);
+    if (!dc) return last_win32_error_or(HRESULT_FROM_WIN32(ERROR_NO_SYSTEM_RESOURCES));
+    SetLastError(ERROR_SUCCESS);
+    const int copied = GetDIBits(dc, bitmap, 0, height, pixels.data(), &info, DIB_RGB_COLORS);
+    const HRESULT result = copied == static_cast<int>(height) ? S_OK : last_win32_error_or(WINCODEC_ERR_BADIMAGE);
+    ReleaseDC(nullptr, dc);
     return result;
 }
 
-std::vector<std::uint8_t> global_bytes(HGLOBAL global,
-    std::size_t maximum = ImageClipboardPayload::kMaxEncodedBytes) {
-    const SIZE_T size = global ? GlobalSize(global) : 0;
-    if (!size || size > maximum) return {};
-    const auto* memory = static_cast<const std::uint8_t*>(GlobalLock(global));
-    if (!memory) return {}; std::vector<std::uint8_t> result(memory, memory + size); GlobalUnlock(global); return result;
-}
-
-std::vector<std::uint8_t> medium_bytes(const STGMEDIUM& medium) {
-    if (medium.tymed == TYMED_HGLOBAL) return global_bytes(medium.hGlobal);
-    if (medium.tymed == TYMED_ISTREAM) return stream_bytes(medium.pstm);
-    return {};
-}
-
-bool decode_encoded(const std::vector<std::uint8_t>& encoded, UINT& width, UINT& height, std::vector<std::uint8_t>& pixels) {
-    if (encoded.empty() || encoded.size() > ImageClipboardPayload::kMaxEncodedBytes) return false;
-    const auto factory = wic_factory(); ComPtr<IWICStream> stream; ComPtr<IWICBitmapDecoder> decoder;
-    ComPtr<IWICBitmapFrameDecode> frame; ComPtr<IWICFormatConverter> converter;
-    if (!factory || FAILED(factory->CreateStream(stream.GetAddressOf()))
-        || FAILED(stream->InitializeFromMemory(const_cast<BYTE*>(encoded.data()), static_cast<DWORD>(encoded.size())))
-        || FAILED(factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnLoad, decoder.GetAddressOf()))
-        || FAILED(decoder->GetFrame(0, frame.GetAddressOf())) || FAILED(frame->GetSize(&width, &height))
-        || !valid_dimensions(width, height) || FAILED(factory->CreateFormatConverter(converter.GetAddressOf()))
-        || FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom))) return false;
-    pixels.resize(static_cast<std::size_t>(width) * height * 4);
-    return SUCCEEDED(converter->CopyPixels(nullptr, width * 4, static_cast<UINT>(pixels.size()), pixels.data()));
-}
-
-bool decode_bitmap(HBITMAP bitmap, UINT& width, UINT& height, std::vector<std::uint8_t>& pixels) {
-    if (!bitmap) return false; BITMAP details{};
-    if (!GetObjectW(bitmap, sizeof(details), &details)) return false;
-    width = static_cast<UINT>(std::abs(details.bmWidth)); height = static_cast<UINT>(std::abs(details.bmHeight));
-    if (!valid_dimensions(width, height)) return false;
-    BITMAPINFO info{}; info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER); info.bmiHeader.biWidth = static_cast<LONG>(width);
-    info.bmiHeader.biHeight = -static_cast<LONG>(height); info.bmiHeader.biPlanes = 1; info.bmiHeader.biBitCount = 32; info.bmiHeader.biCompression = BI_RGB;
-    pixels.resize(static_cast<std::size_t>(width) * height * 4); HDC dc = GetDC(nullptr);
-    const bool ok = GetDIBits(dc, bitmap, 0, height, pixels.data(), &info, DIB_RGB_COLORS) == static_cast<int>(height);
-    ReleaseDC(nullptr, dc); return ok;
-}
-
-bool decode_dib(const std::vector<std::uint8_t>& dib, UINT& width, UINT& height, std::vector<std::uint8_t>& pixels) {
-    if (dib.size() < sizeof(BITMAPCOREHEADER)) return false;
+HRESULT decode_dib(const std::vector<std::uint8_t>& dib, UINT& width, UINT& height, std::vector<std::uint8_t>& pixels) {
+    if (dib.size() < sizeof(BITMAPCOREHEADER)) return WINCODEC_ERR_BADIMAGE;
     const auto* header = reinterpret_cast<const BITMAPINFOHEADER*>(dib.data());
     const DWORD header_size = header->biSize;
     WORD bit_count = 0;
@@ -118,51 +194,77 @@ bool decode_dib(const std::vector<std::uint8_t>& dib, UINT& width, UINT& height,
     std::size_t color_entry_size = sizeof(RGBQUAD);
     if (header_size == sizeof(BITMAPCOREHEADER)) {
         const auto* core = reinterpret_cast<const BITMAPCOREHEADER*>(dib.data());
-        if (!core->bcWidth || !core->bcHeight || core->bcPlanes != 1) return false;
+        if (!core->bcWidth || !core->bcHeight || core->bcPlanes != 1) return WINCODEC_ERR_BADIMAGE;
         width = core->bcWidth; signed_height = core->bcHeight; bit_count = core->bcBitCount;
         if (bit_count <= 8) colors = 1ULL << bit_count;
         color_entry_size = sizeof(RGBTRIPLE);
     } else {
         if (header_size < sizeof(BITMAPINFOHEADER) || header_size > dib.size()
-            || header->biWidth <= 0 || header->biHeight == 0 || header->biPlanes != 1) return false;
+            || header->biWidth <= 0 || header->biHeight == 0 || header->biPlanes != 1) return WINCODEC_ERR_BADIMAGE;
         width = static_cast<UINT>(header->biWidth); signed_height = header->biHeight;
         bit_count = header->biBitCount; compression = header->biCompression;
         colors = header->biClrUsed;
         if (!colors && bit_count <= 8) colors = 1ULL << bit_count;
     }
-    height = static_cast<UINT>(std::abs(signed_height));
-    if (!valid_dimensions(width, height)) return false;
-    if (colors > (dib.size() - header_size) / color_entry_size) return false;
+    height = static_cast<UINT>(std::abs(static_cast<std::int64_t>(signed_height)));
+    if (!valid_dimensions(width, height)) return WINCODEC_ERR_IMAGESIZEOUTOFRANGE;
+    if (colors > (dib.size() - header_size) / color_entry_size) return WINCODEC_ERR_BADIMAGE;
     std::size_t offset = header_size + colors * color_entry_size;
     if ((compression == BI_BITFIELDS || compression == kBiAlphaBitfields)
         && header_size == sizeof(BITMAPINFOHEADER)) {
         const std::size_t mask_count = compression == kBiAlphaBitfields ? 4 : 3;
-        if (offset > dib.size() - mask_count * sizeof(DWORD)) return false;
+        if (dib.size() - offset < mask_count * sizeof(DWORD)) return WINCODEC_ERR_BADIMAGE;
         offset += mask_count * sizeof(DWORD);
     }
-    if (offset >= dib.size()) return false;
+    if (offset >= dib.size()) return WINCODEC_ERR_BADIMAGE;
+    if (bit_count && (compression == BI_RGB || compression == BI_BITFIELDS || compression == kBiAlphaBitfields)) {
+        const std::size_t stride = ((static_cast<std::size_t>(width) * bit_count + 31U) / 32U) * 4U;
+        if (stride > (dib.size() - offset) / height) return WINCODEC_ERR_BADIMAGE;
+    } else if (header_size >= sizeof(BITMAPINFOHEADER) && header->biSizeImage > dib.size() - offset) {
+        return WINCODEC_ERR_BADIMAGE;
+    }
     if (bit_count == 32 && (compression == BI_RGB || compression == BI_BITFIELDS || compression == kBiAlphaBitfields)) {
         const std::size_t stride = static_cast<std::size_t>(width) * 4;
-        if (offset + stride * height > dib.size()) return false;
         pixels.resize(stride * height);
         for (UINT row = 0; row < height; ++row) {
             const UINT source_row = signed_height < 0 ? row : height - row - 1;
             std::memcpy(pixels.data() + static_cast<std::size_t>(row) * stride,
                 dib.data() + offset + static_cast<std::size_t>(source_row) * stride, stride);
         }
-        return true;
+        return S_OK;
     }
-    BITMAPV5HEADER destination{}; destination.bV5Size = sizeof(destination); destination.bV5Width = static_cast<LONG>(width);
-    destination.bV5Height = -static_cast<LONG>(height); destination.bV5Planes = 1; destination.bV5BitCount = 32; destination.bV5Compression = BI_RGB;
-    void* target_pixels = nullptr; HDC screen = GetDC(nullptr);
-    HBITMAP target = CreateDIBSection(screen, reinterpret_cast<BITMAPINFO*>(&destination), DIB_RGB_COLORS, &target_pixels, nullptr, 0);
-    HDC dc = CreateCompatibleDC(screen); HGDIOBJ previous = target && dc ? SelectObject(dc, target) : nullptr;
-    const int copied = target && dc ? StretchDIBits(dc, 0, 0, width, height, 0, 0, width, height,
-        dib.data() + offset, reinterpret_cast<const BITMAPINFO*>(dib.data()), DIB_RGB_COLORS, SRCCOPY) : 0;
-    if (dc && previous) SelectObject(dc, previous); if (dc) DeleteDC(dc); ReleaseDC(nullptr, screen);
-    if (!target || copied == GDI_ERROR || !target_pixels) { if (target) DeleteObject(target); return false; }
-    pixels.assign(static_cast<std::uint8_t*>(target_pixels), static_cast<std::uint8_t*>(target_pixels) + static_cast<std::size_t>(width) * height * 4);
-    DeleteObject(target); return true;
+    BITMAPV5HEADER destination{};
+    destination.bV5Size = sizeof(destination);
+    destination.bV5Width = static_cast<LONG>(width);
+    destination.bV5Height = -static_cast<LONG>(height);
+    destination.bV5Planes = 1;
+    destination.bV5BitCount = 32;
+    destination.bV5Compression = BI_RGB;
+    void* target_pixels = nullptr;
+    SetLastError(ERROR_SUCCESS);
+    const ScopedBitmap target{CreateDIBSection(nullptr, reinterpret_cast<BITMAPINFO*>(&destination),
+        DIB_RGB_COLORS, &target_pixels, nullptr, 0)};
+    if (!target.handle || !target_pixels) return last_win32_error_or(WINCODEC_ERR_BADIMAGE);
+    SetLastError(ERROR_SUCCESS);
+    HDC dc = CreateCompatibleDC(nullptr);
+    if (!dc) return last_win32_error_or(HRESULT_FROM_WIN32(ERROR_NO_SYSTEM_RESOURCES));
+    SetLastError(ERROR_SUCCESS);
+    const HGDIOBJ previous = SelectObject(dc, target.handle);
+    HRESULT result = S_OK;
+    if (!previous || previous == HGDI_ERROR) {
+        result = last_win32_error_or(WINCODEC_ERR_BADIMAGE);
+    } else {
+        SetLastError(ERROR_SUCCESS);
+        const int copied = StretchDIBits(dc, 0, 0, width, height, 0, 0, width, height,
+            dib.data() + offset, reinterpret_cast<const BITMAPINFO*>(dib.data()), DIB_RGB_COLORS, SRCCOPY);
+        if (copied == 0 || copied == GDI_ERROR) result = last_win32_error_or(WINCODEC_ERR_BADIMAGE);
+        SelectObject(dc, previous);
+    }
+    DeleteDC(dc);
+    if (FAILED(result)) return result;
+    const auto* converted = static_cast<const std::uint8_t*>(target_pixels);
+    pixels.assign(converted, converted + static_cast<std::size_t>(width) * height * 4);
+    return S_OK;
 }
 
 void repair_zero_alpha(std::vector<std::uint8_t>& pixels) {
@@ -170,37 +272,59 @@ void repair_zero_alpha(std::vector<std::uint8_t>& pixels) {
     if (!any_alpha) for (std::size_t i = 3; i < pixels.size(); i += 4) pixels[i] = 255;
 }
 
-std::vector<std::uint8_t> encode_png(const std::vector<std::uint8_t>& pixels, UINT width, UINT height, UINT output_width = 0, UINT output_height = 0) {
-    const auto factory = wic_factory(); if (!factory) return {};
-    ComPtr<IWICBitmap> bitmap; ComPtr<IWICBitmapSource> source; ComPtr<IWICBitmapScaler> scaler;
-    if (FAILED(factory->CreateBitmapFromMemory(width, height, GUID_WICPixelFormat32bppBGRA, width * 4,
-        static_cast<UINT>(pixels.size()), const_cast<BYTE*>(pixels.data()), bitmap.GetAddressOf()))) return {};
-    source = bitmap;
-    if (output_width && output_height && (output_width != width || output_height != height)) {
-        if (FAILED(factory->CreateBitmapScaler(scaler.GetAddressOf()))
-            || FAILED(scaler->Initialize(bitmap.Get(), output_width, output_height, WICBitmapInterpolationModeFant))) return {};
+HRESULT encode_png(const std::vector<std::uint8_t>& pixels, UINT width, UINT height,
+    UINT output_width, UINT output_height, std::vector<std::uint8_t>& encoded) {
+    ComPtr<IWICImagingFactory> factory;
+    ComPtr<IWICBitmap> bitmap;
+    ComPtr<IWICBitmapScaler> scaler;
+    HRESULT result = wic_factory(factory);
+    if (FAILED(result)
+        || FAILED(result = factory->CreateBitmapFromMemory(width, height, GUID_WICPixelFormat32bppBGRA, width * 4,
+            static_cast<UINT>(pixels.size()), const_cast<BYTE*>(pixels.data()), bitmap.GetAddressOf()))) return result;
+    ComPtr<IWICBitmapSource> source = bitmap;
+    if (output_width != width || output_height != height) {
+        if (FAILED(result = factory->CreateBitmapScaler(scaler.GetAddressOf()))
+            || FAILED(result = scaler->Initialize(bitmap.Get(), output_width, output_height,
+                WICBitmapInterpolationModeFant))) return result;
         source = scaler;
     }
-    ComPtr<IStream> stream; ComPtr<IWICBitmapEncoder> encoder; ComPtr<IWICBitmapFrameEncode> frame; ComPtr<IPropertyBag2> properties;
-    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, stream.GetAddressOf()))
-        || FAILED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, encoder.GetAddressOf()))
-        || FAILED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache))
-        || FAILED(encoder->CreateNewFrame(frame.GetAddressOf(), properties.GetAddressOf()))
-        || FAILED(frame->Initialize(properties.Get())) || FAILED(frame->SetSize(output_width ? output_width : width, output_height ? output_height : height))) return {};
+    ComPtr<IStream> stream;
+    ComPtr<IWICBitmapEncoder> encoder;
+    ComPtr<IWICBitmapFrameEncode> frame;
+    ComPtr<IPropertyBag2> properties;
+    if (FAILED(result = CreateStreamOnHGlobal(nullptr, TRUE, stream.GetAddressOf()))
+        || FAILED(result = factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, encoder.GetAddressOf()))
+        || FAILED(result = encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache))
+        || FAILED(result = encoder->CreateNewFrame(frame.GetAddressOf(), properties.GetAddressOf()))
+        || FAILED(result = frame->Initialize(properties.Get()))
+        || FAILED(result = frame->SetSize(output_width, output_height))) return result;
     WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
-    if (FAILED(frame->SetPixelFormat(&format)) || FAILED(frame->WriteSource(source.Get(), nullptr))
-        || FAILED(frame->Commit()) || FAILED(encoder->Commit())) return {};
-    HGLOBAL global = nullptr; return SUCCEEDED(GetHGlobalFromStream(stream.Get(), &global)) ? global_bytes(global) : std::vector<std::uint8_t>{};
+    HGLOBAL global = nullptr;
+    if (FAILED(result = frame->SetPixelFormat(&format))
+        || FAILED(result = frame->WriteSource(source.Get(), nullptr))
+        || FAILED(result = frame->Commit())
+        || FAILED(result = encoder->Commit())
+        || FAILED(result = GetHGlobalFromStream(stream.Get(), &global))) return result;
+    return global_bytes(global, encoded);
 }
 
-std::optional<ImageClipboardPayload> make_payload(UINT width, UINT height, std::vector<std::uint8_t> pixels) {
-    if (!valid_dimensions(width, height) || pixels.size() != static_cast<std::size_t>(width) * height * 4) return std::nullopt;
-    repair_zero_alpha(pixels); ImageClipboardPayload result; result.width = width; result.height = height;
-    result.png = encode_png(pixels, width, height); if (result.png.empty() || result.png.size() > ImageClipboardPayload::kMaxEncodedBytes) return std::nullopt;
+std::optional<ImageClipboardPayload> make_payload(UINT width, UINT height, std::vector<std::uint8_t> pixels,
+    HRESULT& status, CLIPFORMAT format = 0) {
+    status = WINCODEC_ERR_IMAGESIZEOUTOFRANGE;
+    if (!valid_dimensions(width, height)) return std::nullopt;
+    status = WINCODEC_ERR_BADIMAGE;
+    if (pixels.size() != static_cast<std::size_t>(width) * height * 4) return std::nullopt;
+    repair_zero_alpha(pixels);
+    ImageClipboardPayload result;
+    result.width = width;
+    result.height = height;
+    status = encode_png(pixels, width, height, width, height, result.png);
+    if (FAILED(status)) return std::nullopt;
     const double scale = std::min(1.0, static_cast<double>(ImageClipboardPayload::kPreviewMaxEdge) / std::max(width, height));
     const UINT preview_width = std::max(1U, static_cast<UINT>(std::lround(width * scale)));
     const UINT preview_height = std::max(1U, static_cast<UINT>(std::lround(height * scale)));
-    result.preview_png = encode_png(pixels, width, height, preview_width, preview_height);
+    const HRESULT preview_status = encode_png(pixels, width, height, preview_width, preview_height, result.preview_png);
+    if (FAILED(preview_status)) log_image_read_failure(L"encode_preview", format, preview_status);
     result.sha256 = hash_bytes(result.png); return result;
 }
 
@@ -212,7 +336,7 @@ HGLOBAL copy_global(const void* data, std::size_t size) {
 
 std::vector<std::uint8_t> make_dib(const ImageClipboardPayload& payload, bool v5) {
     UINT width = 0, height = 0; std::vector<std::uint8_t> pixels;
-    if (!decode_encoded(payload.png, width, height, pixels)) return {};
+    if (FAILED(decode_encoded(payload.png, width, height, pixels))) return {};
     const std::size_t header_size = v5 ? sizeof(BITMAPV5HEADER) : sizeof(BITMAPINFOHEADER);
     std::vector<std::uint8_t> result(header_size + pixels.size());
     if (v5) {
@@ -231,7 +355,7 @@ std::vector<std::uint8_t> make_dib(const ImageClipboardPayload& payload, bool v5
 
 HBITMAP make_bitmap(const ImageClipboardPayload& payload) {
     UINT width = 0, height = 0; std::vector<std::uint8_t> pixels;
-    if (!decode_encoded(payload.png, width, height, pixels)) return nullptr;
+    if (FAILED(decode_encoded(payload.png, width, height, pixels))) return nullptr;
     BITMAPV5HEADER header{}; header.bV5Size = sizeof(header); header.bV5Width = static_cast<LONG>(width);
     header.bV5Height = -static_cast<LONG>(height); header.bV5Planes = 1; header.bV5BitCount = 32; header.bV5Compression = BI_RGB;
     void* target = nullptr; HDC dc = GetDC(nullptr); HBITMAP bitmap = CreateDIBSection(dc,
@@ -389,39 +513,140 @@ private:
 }
 
 std::optional<ImageClipboardPayload> normalize_png_payload(const std::vector<std::uint8_t>& png) {
-    UINT width = 0, height = 0; std::vector<std::uint8_t> pixels;
-    return decode_encoded(png, width, height, pixels) ? make_payload(width, height, std::move(pixels)) : std::nullopt;
+    UINT width = 0, height = 0;
+    std::vector<std::uint8_t> pixels;
+    HRESULT status = decode_encoded(png, width, height, pixels);
+    return SUCCEEDED(status) ? make_payload(width, height, std::move(pixels), status) : std::nullopt;
 }
 
 std::optional<ImageClipboardPayload> normalize_bgra_payload(
     UINT width, UINT height, const std::vector<std::uint8_t>& pixels) {
-    return make_payload(width, height, pixels);
+    HRESULT status = S_OK;
+    return make_payload(width, height, pixels, status);
 }
 
-std::optional<ImageClipboardPayload> read_image_payload(IDataObject* data) {
-    if (!data) return std::nullopt;
+bool is_retryable_clipboard_error(HRESULT result) noexcept {
+    switch (result) {
+        case CLIPBRD_E_CANT_OPEN:
+        case CLIPBRD_E_CANT_CLOSE:
+        case RPC_E_CALL_REJECTED:
+        case RPC_E_RETRY:
+        case RPC_E_SERVERCALL_RETRYLATER:
+        case RPC_E_SERVERCALL_REJECTED:
+        case RPC_E_DISCONNECTED:
+        case RPC_E_SERVER_DIED:
+        case RPC_E_SERVER_DIED_DNE:
+        case RPC_E_OUT_OF_RESOURCES:
+        case CO_E_OBJNOTCONNECTED:
+        case OLE_E_NOTRUNNING:
+        case E_PENDING:
+        case E_OUTOFMEMORY:
+        case STG_E_INSUFFICIENTMEMORY:
+        case STG_E_LOCKVIOLATION:
+        case HRESULT_FROM_WIN32(ERROR_BUSY):
+        case HRESULT_FROM_WIN32(ERROR_RETRY):
+        case HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_MEMORY):
+        case HRESULT_FROM_WIN32(ERROR_NO_SYSTEM_RESOURCES):
+        case HRESULT_FROM_WIN32(ERROR_COMMITMENT_LIMIT):
+        case HRESULT_FROM_WIN32(RPC_S_SERVER_UNAVAILABLE):
+        case HRESULT_FROM_WIN32(RPC_S_SERVER_TOO_BUSY):
+            return true;
+        default:
+            return false;
+    }
+}
+
+std::optional<ImageClipboardPayload> read_image_payload(IDataObject* data, ImageReadDiagnostics* diagnostics) {
+    ImageReadDiagnostics local_diagnostics;
+    auto& outcome = diagnostics ? *diagnostics : local_diagnostics;
+    outcome = {};
+    if (!data) {
+        outcome.last_result = E_POINTER;
+        return std::nullopt;
+    }
+    HRESULT unsupported = S_OK;
+    const auto record_failure = [&](const wchar_t* stage, CLIPFORMAT format, HRESULT result) {
+        outcome.retryable_failure |= is_retryable_clipboard_error(result);
+        outcome.last_result = result;
+        log_image_read_failure(stage, format, result);
+    };
+    const auto read_format = [&](FORMATETC format) -> std::optional<ImageClipboardPayload> {
+        const wchar_t* stage = L"get_data";
+        try {
+            const bool bitmap = format.cfFormat == CF_BITMAP;
+            const bool dib = format.cfFormat == CF_DIBV5 || format.cfFormat == CF_DIB;
+            constexpr std::size_t kMaximumDibBytes = static_cast<std::size_t>(ImageClipboardPayload::kMaxPixels) * 4U + 4096U;
+            UINT width = 0, height = 0;
+            std::vector<std::uint8_t> bytes, pixels;
+            HRESULT result = S_OK;
+            {
+                ClipboardMedium medium;
+                result = data->GetData(&format, &medium.value);
+                if (FAILED(result)) {
+                    // 部分来源的 QueryGetData（可用性查询）与实际取数不一致，先尝试实际取数。
+                    const HRESULT available = data->QueryGetData(&format);
+                    const bool advertised = available == S_OK;
+                    outcome.image_format_available |= advertised;
+                    // 已公布的同一种格式取数失败，可能是来源尚未完成延迟渲染。
+                    if (advertised && (result == E_FAIL || result == DV_E_FORMATETC)) {
+                        outcome.retryable_failure = true;
+                    }
+                    if (advertised || !is_unsupported_image_format(result)) {
+                        record_failure(stage, format.cfFormat, result);
+                    } else {
+                        unsupported = result;
+                    }
+                    if (!is_retryable_clipboard_error(result) && is_retryable_clipboard_error(available)) {
+                        record_failure(L"query_data", format.cfFormat, available);
+                    }
+                    return std::nullopt;
+                }
+                medium.acquired = true;
+                outcome.image_format_available = true;
+                stage = bitmap ? L"decode_bitmap" : L"read_medium";
+                if (bitmap) {
+                    result = medium.value.tymed == TYMED_GDI
+                        ? decode_bitmap(medium.value.hBitmap, width, height, pixels) : DV_E_TYMED;
+                } else if (dib) {
+                    result = medium.value.tymed == TYMED_HGLOBAL
+                        ? global_bytes(medium.value.hGlobal, bytes, kMaximumDibBytes) : DV_E_TYMED;
+                } else {
+                    result = medium_bytes(medium.value, bytes);
+                }
+            }
+            if (SUCCEEDED(result) && !bitmap) {
+                stage = dib ? L"decode_dib" : L"decode_encoded";
+                result = dib ? decode_dib(bytes, width, height, pixels) : decode_encoded(bytes, width, height, pixels);
+            }
+            if (SUCCEEDED(result)) {
+                stage = L"encode_png";
+                if (auto payload = make_payload(width, height, std::move(pixels), result, format.cfFormat)) {
+                    return payload;
+                }
+            }
+            record_failure(stage, format.cfFormat, result);
+        } catch (const std::bad_alloc&) {
+            record_failure(stage, format.cfFormat, E_OUTOFMEMORY);
+        }
+        return std::nullopt;
+    };
+
     const std::array<const wchar_t*, 12> encoded_names{L"PNG", L"image/png", L"JFIF", L"JPEG", L"JPG",
         L"image/jpeg", L"image/jpg", L"GIF", L"image/gif", L"BMP", L"image/bmp", L"Bitmap"};
     for (const auto* name : encoded_names) {
-        FORMATETC format{static_cast<CLIPFORMAT>(RegisterClipboardFormatW(name)), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL | TYMED_ISTREAM};
-        STGMEDIUM medium{}; if (SUCCEEDED(data->GetData(&format, &medium))) {
-            const auto bytes = medium_bytes(medium); ReleaseStgMedium(&medium); UINT width = 0, height = 0; std::vector<std::uint8_t> pixels;
-            if (decode_encoded(bytes, width, height, pixels)) return make_payload(width, height, std::move(pixels));
+        SetLastError(ERROR_SUCCESS);
+        const auto format = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(name));
+        if (!format) {
+            record_failure(L"register_format", 0, last_win32_error_or(E_FAIL));
+            continue;
         }
+        if (auto payload = read_format({format, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL | TYMED_ISTREAM})) return payload;
     }
-    for (const CLIPFORMAT format_id : std::array<CLIPFORMAT, 2>{static_cast<CLIPFORMAT>(CF_DIBV5), static_cast<CLIPFORMAT>(CF_DIB)}) {
-        FORMATETC format{format_id, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL}; STGMEDIUM medium{};
-        if (SUCCEEDED(data->GetData(&format, &medium))) {
-            constexpr std::size_t kMaximumDibBytes = static_cast<std::size_t>(ImageClipboardPayload::kMaxPixels) * 4U + 4096U;
-            const auto bytes = global_bytes(medium.hGlobal, kMaximumDibBytes); ReleaseStgMedium(&medium); UINT width = 0, height = 0; std::vector<std::uint8_t> pixels;
-            if (decode_dib(bytes, width, height, pixels)) return make_payload(width, height, std::move(pixels));
-        }
+    for (const auto format : std::array<CLIPFORMAT, 2>{CF_DIBV5, CF_DIB}) {
+        if (auto payload = read_format({format, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL})) return payload;
     }
-    FORMATETC bitmap_format{CF_BITMAP, nullptr, DVASPECT_CONTENT, -1, TYMED_GDI}; STGMEDIUM medium{};
-    if (SUCCEEDED(data->GetData(&bitmap_format, &medium))) {
-        UINT width = 0, height = 0; std::vector<std::uint8_t> pixels; const bool ok = decode_bitmap(medium.hBitmap, width, height, pixels);
-        ReleaseStgMedium(&medium); if (ok) return make_payload(width, height, std::move(pixels));
-    }
+    if (auto payload = read_format({CF_BITMAP, nullptr, DVASPECT_CONTENT, -1, TYMED_GDI})) return payload;
+    if (outcome.last_result == S_OK) outcome.last_result = unsupported;
     return std::nullopt;
 }
 

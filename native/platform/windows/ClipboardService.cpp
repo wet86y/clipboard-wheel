@@ -25,8 +25,9 @@ constexpr UINT_PTR kRetryTimer = 1;
 constexpr UINT_PTR kSendPasteTimer = 2;
 constexpr UINT_PTR kCaptureTimer = 3;
 constexpr UINT_PTR kCaptureRetryTimer = 4;
+constexpr UINT_PTR kCaptureRecoveryTimer = 5; // 解锁或唤醒后的补读定时器。
 constexpr UINT kRetryIntervalMs = 20;
-constexpr UINT kCaptureRetryIntervalMs = 50;
+constexpr UINT kCaptureRecoveryDelayMs = 300;
 constexpr DWORD kClipboardFlushRetryIntervalMs = 50;
 constexpr ULONGLONG kRetryTimeoutMs = 1500;
 
@@ -108,8 +109,14 @@ bool send_ctrl_v(InputGeneration generation) {
 
 } // namespace
 
-ClipboardService::ClipboardService(smk::core::ClipboardHistory& history, ChangedCallback changed, bool capture_images)
-    : history_(history), changed_(std::move(changed)), capture_images_(capture_images) {}
+ClipboardService::ClipboardService(smk::core::ClipboardHistory& history, ChangedCallback changed, bool capture_images,
+    ClipboardCaptureSource capture_source)
+    : history_(history), changed_(std::move(changed)), capture_source_(std::move(capture_source)),
+      capture_images_(capture_images) {
+    if (!capture_source_.read) capture_source_.read = [](IDataObject** data) { return OleGetClipboard(data); };
+    if (!capture_source_.sequence) capture_source_.sequence = [] { return GetClipboardSequenceNumber(); };
+    if (!capture_source_.contains_image) capture_source_.contains_image = clipboard_has_image_format;
+}
 
 ClipboardService::~ClipboardService() { stop(); }
 
@@ -125,14 +132,57 @@ bool ClipboardService::start(HINSTANCE instance) {
     return AddClipboardFormatListener(window_) != FALSE;
 }
 
+void ClipboardService::cancel_capture_requests() noexcept {
+    if (window_) {
+        KillTimer(window_, kCaptureTimer);
+        KillTimer(window_, kCaptureRetryTimer);
+        KillTimer(window_, kCaptureRecoveryTimer);
+    }
+    capture_retry_state_.cancel();
+    scheduled_capture_generation_ = capture_retry_state_.generation();
+    scheduled_capture_sequence_ = 0;
+    capture_retry_due_at_ = 0;
+    capture_recovery_due_at_ = 0;
+    capture_coalescer_.cancel();
+}
+
+bool ClipboardService::owns_current_clipboard() const noexcept {
+    return owned_clipboard_ && OleIsCurrentClipboard(owned_clipboard_.Get()) == S_OK;
+}
+
+void ClipboardService::set_capture_images(bool enabled) noexcept {
+    if (capture_images_ == enabled) return;
+    capture_images_ = enabled;
+    if (enabled && !capture_suspended_ && capture_source_.contains_image()) {
+        last_complete_capture_sequence_ = 0;
+        resume_capture();
+    }
+}
+
+void ClipboardService::suspend_capture(ClipboardCapturePauseReason reason) noexcept {
+    capture_pause_reasons_ |= static_cast<unsigned>(reason);
+    capture_suspended_ = true;
+    cancel_capture_requests();
+    SMK_DIAGNOSTIC_EVENT("clipboard.capture_suspended", L"reason=session_or_power");
+}
+
+void ClipboardService::resume_capture(ClipboardCapturePauseReason reason) noexcept {
+    capture_pause_reasons_ &= ~static_cast<unsigned>(reason);
+    capture_suspended_ = capture_pause_reasons_ != 0;
+    if (!window_ || capture_suspended_) return;
+    // 重复的自动唤醒和用户解锁通知合并为一次补读，不在系统广播栈内调用来源程序。
+    capture_recovery_due_at_ = GetTickCount64() + kCaptureRecoveryDelayMs;
+    if (!SetTimer(window_, kCaptureRecoveryTimer, kCaptureRecoveryDelayMs, nullptr)) {
+        capture_recovery_due_at_ = 0;
+        SMK_DIAGNOSTIC_EVENT("clipboard.capture_recovery_failed", std::format(L"stage=timer error={}", GetLastError()));
+    }
+}
+
 void ClipboardService::stop() {
     if (window_) {
         KillTimer(window_, kRetryTimer);
         KillTimer(window_, kSendPasteTimer);
-        KillTimer(window_, kCaptureTimer);
-        KillTimer(window_, kCaptureRetryTimer);
-        capture_retry_state_.cancel();
-        capture_coalescer_.cancel();
+        cancel_capture_requests();
         RemoveClipboardFormatListener(window_);
         if (pending_entry_ || clipboard_replaced_) fail_pending_paste(L"shutdown");
         DestroyWindow(window_);
@@ -169,12 +219,13 @@ LRESULT ClipboardService::handle_message(UINT message, WPARAM wparam, LPARAM lpa
     if ((pending_entry_ || paste_target_ || clipboard_replaced_)
         && !keyboard_input().accepts(pending_input_generation_)) cancel_pending_paste();
     if (message == WM_CLIPBOARDUPDATE) {
-        KillTimer(window_, kCaptureTimer);
-        KillTimer(window_, kCaptureRetryTimer);
+        const bool recovery_pending = capture_recovery_due_at_ != 0;
+        cancel_capture_requests();
         scheduled_capture_generation_ = capture_retry_state_.begin();
+        scheduled_capture_sequence_ = capture_source_.sequence();
         const ULONGLONG now = GetTickCount64();
-        if (now >= suppress_capture_until_) {
-            const ULONGLONG quiet_period = capture_images_ && clipboard_has_image_format()
+        if (!capture_suspended_ && now >= suppress_capture_until_ && !owns_current_clipboard()) {
+            const ULONGLONG quiet_period = capture_images_ && capture_source_.contains_image()
                 ? ClipboardUpdateCoalescer::kImageQuietPeriodMs
                 : ClipboardUpdateCoalescer::kQuietPeriodMs;
             capture_coalescer_.note_update(now, quiet_period);
@@ -185,7 +236,25 @@ LRESULT ClipboardService::handle_message(UINT message, WPARAM wparam, LPARAM lpa
             }
         } else {
             capture_coalescer_.cancel();
+            // 抑制期内的新通知不能吞掉已安排的会话恢复；补读到期后仍会核对自有剪贴板。
+            if (recovery_pending && !capture_suspended_) resume_capture();
         }
+        return 0;
+    }
+    if (message == WM_TIMER && wparam == kCaptureRecoveryTimer) {
+        if (!capture_recovery_due_at_ || GetTickCount64() < capture_recovery_due_at_) return 0;
+        KillTimer(window_, kCaptureRecoveryTimer);
+        capture_recovery_due_at_ = 0;
+        if (capture_suspended_) return 0;
+        const ULONGLONG now = GetTickCount64();
+        if (now < suppress_capture_until_ || pending_entry_ || paste_target_ || clipboard_replaced_) {
+            resume_capture();
+            return 0;
+        }
+        const DWORD sequence = capture_source_.sequence();
+        if (owns_current_clipboard() || (sequence != 0 && sequence == last_complete_capture_sequence_)) return 0;
+        SMK_DIAGNOSTIC_EVENT("clipboard.capture_recovery", std::format(L"sequence={}", sequence));
+        (void)capture_current();
         return 0;
     }
     if (message == kAttemptPasteMessage) { (void)attempt_pending_paste(); return 0; }
@@ -224,7 +293,13 @@ LRESULT ClipboardService::handle_message(UINT message, WPARAM wparam, LPARAM lpa
         return 0;
     }
     if (message == WM_TIMER && wparam == kCaptureRetryTimer) {
+        if (!capture_retry_due_at_ || GetTickCount64() < capture_retry_due_at_) return 0;
         KillTimer(window_, kCaptureRetryTimer);
+        capture_retry_due_at_ = 0;
+        if (capture_in_progress_) {
+            schedule_capture_retry();
+            return 0;
+        }
         if (!capture_retry_state_.advance(scheduled_capture_generation_)
             || GetTickCount64() < suppress_capture_until_) return 0;
         if (capture_current_once() == CaptureAttempt::busy) schedule_capture_retry();
@@ -256,34 +331,88 @@ std::wstring ClipboardService::make_id() {
 }
 
 bool ClipboardService::capture_current() {
+    if (!window_ || capture_suspended_) return false;
+    cancel_capture_requests();
     scheduled_capture_generation_ = capture_retry_state_.begin();
+    scheduled_capture_sequence_ = capture_source_.sequence();
     const auto result = capture_current_once();
     if (result == CaptureAttempt::busy) schedule_capture_retry();
     return result == CaptureAttempt::captured;
 }
 
 ClipboardService::CaptureAttempt ClipboardService::capture_current_once() {
-    const DWORD sequence = GetClipboardSequenceNumber();
+    if (capture_suspended_ || GetTickCount64() < suppress_capture_until_
+        || pending_entry_ || paste_target_ || clipboard_replaced_ || owns_current_clipboard()) return CaptureAttempt::unavailable;
+    if (capture_in_progress_) return CaptureAttempt::busy;
+    struct CaptureGuard { // 同线程 OLE（对象链接与嵌入）重入保护，所有返回路径均复位。
+        bool& active; // 当前是否处于捕获取数中。
+        explicit CaptureGuard(bool& value) : active(value) { active = true; }
+        ~CaptureGuard() { active = false; }
+    } guard(capture_in_progress_);
+    const auto generation = scheduled_capture_generation_;
+    const bool capture_images = capture_images_;
+    const DWORD sequence = capture_source_.sequence();
+    if (scheduled_capture_sequence_ != 0 && sequence != scheduled_capture_sequence_) return CaptureAttempt::unavailable;
+    const bool expects_image = capture_images && capture_source_.contains_image();
+#if defined(SMK_DIAGNOSTICS)
+    const HWND owner = GetClipboardOwner();
+    DWORD owner_pid = 0;
+    if (owner) GetWindowThreadProcessId(owner, &owner_pid);
+    SMK_DIAGNOSTIC_EVENT("clipboard.capture_attempt", std::format(
+        L"sequence={} attempt={} image_expected={} owner_pid={}", sequence,
+        capture_retry_state_.attempt(), expects_image, owner_pid));
+#endif
     IDataObject* raw = nullptr;
-    const HRESULT clipboard_result = OleGetClipboard(&raw);
-    if (clipboard_result == CLIPBRD_E_CANT_OPEN) return CaptureAttempt::busy;
-    if (FAILED(clipboard_result) || !raw) return CaptureAttempt::unavailable;
+    const HRESULT clipboard_result = capture_source_.read(&raw);
     std::unique_ptr<IDataObject, void (*)(IDataObject*)> data(raw, [](IDataObject* value) { value->Release(); });
-
-    auto entry = create_entry_from_data_object(data.get(), capture_images_);
-    if (!entry) return CaptureAttempt::unavailable;
-    const DWORD completed_sequence = GetClipboardSequenceNumber();
+    if (generation != scheduled_capture_generation_ || capture_suspended_) return CaptureAttempt::unavailable;
+    if (FAILED(clipboard_result) || !raw) {
+        SMK_DIAGNOSTIC_EVENT("clipboard.capture_failed", std::format(
+            L"stage=clipboard hr=0x{:08X} sequence={}", static_cast<unsigned>(clipboard_result), sequence));
+        return is_retryable_clipboard_error(clipboard_result) ? CaptureAttempt::busy : CaptureAttempt::unavailable;
+    }
+    ImageReadDiagnostics diagnostics;
+    auto entry = create_entry_from_data_object(data.get(), capture_images, &diagnostics);
+    if (generation != scheduled_capture_generation_ || capture_suspended_ || capture_images != capture_images_
+        || GetTickCount64() < suppress_capture_until_ || owns_current_clipboard()) return CaptureAttempt::unavailable;
+    const DWORD completed_sequence = capture_source_.sequence();
     // OLE（对象链接与嵌入）取数可能泵消息；复制已变更时重试，避免混用两次内容。
-    if (sequence != 0 && completed_sequence != sequence) return CaptureAttempt::busy;
+    if (sequence != 0 && completed_sequence != sequence) {
+        // 延迟呈现也可能推进序列号；改用新代次并重新等待静默期，不借旧任务直接读取新内容。
+        cancel_capture_requests();
+        scheduled_capture_generation_ = capture_retry_state_.begin();
+        scheduled_capture_sequence_ = completed_sequence;
+        const auto quiet_period = capture_images && capture_source_.contains_image()
+            ? ClipboardUpdateCoalescer::kImageQuietPeriodMs : ClipboardUpdateCoalescer::kQuietPeriodMs;
+        capture_coalescer_.note_update(GetTickCount64(), quiet_period);
+        if (!SetTimer(window_, kCaptureTimer, static_cast<UINT>(quiet_period), nullptr)) {
+            capture_coalescer_.cancel();
+            schedule_capture_retry();
+        }
+        return CaptureAttempt::unavailable;
+    }
+    const bool missing_image = capture_images && (!entry || (!entry->looks_like_spreadsheet && !entry->has_image()))
+        && (expects_image || diagnostics.image_format_available)
+        && (diagnostics.retryable_failure || !diagnostics.image_format_available);
+    if (missing_image) {
+        SMK_DIAGNOSTIC_EVENT("clipboard.capture_failed", std::format(
+            L"stage=image hr=0x{:08X} sequence={} attempt={}", static_cast<unsigned>(diagnostics.last_result),
+            completed_sequence, capture_retry_state_.attempt()));
+        if (capture_retry_state_.attempt() < ClipboardCaptureRetryState::kMaximumAttempts) return CaptureAttempt::busy;
+        SMK_DIAGNOSTIC_EVENT("clipboard.capture_retry_exhausted", std::format(L"sequence={}", completed_sequence));
+    }
+    if (!entry) return CaptureAttempt::unavailable;
     if (entry->is_image_content) entry->source_clipboard_sequence = completed_sequence;
     entry->id = make_id();
     history_.add_or_promote(std::move(*entry));
+    if (!missing_image) last_complete_capture_sequence_ = completed_sequence;
     if (changed_) changed_();
     return CaptureAttempt::captured;
 }
 
 std::optional<smk::core::ClipboardEntry> ClipboardService::create_entry_from_data_object(
-    IDataObject* data, bool capture_images) {
+    IDataObject* data, bool capture_images, ImageReadDiagnostics* diagnostics) {
+    if (diagnostics) *diagnostics = {};
     if (!data) return std::nullopt;
     smk::core::ClipboardEntry entry;
     entry.plain_text = read_text_format(data, CF_UNICODETEXT, true);
@@ -296,7 +425,7 @@ std::optional<smk::core::ClipboardEntry> ClipboardService::create_entry_from_dat
         || contains_ignore_case(entry.html_text, L"<table");
     entry.looks_like_single_cell = !entry.plain_text.empty() && entry.plain_text.find_first_of(L"\t\r\n") == std::wstring::npos;
     if (capture_images && !entry.looks_like_spreadsheet) {
-        if (auto image = read_image_payload(data)) {
+        if (auto image = read_image_payload(data, diagnostics)) {
             entry.image_png_bytes = std::make_shared<const std::vector<std::uint8_t>>(std::move(image->png));
             entry.preview_image_png_bytes = std::make_shared<const std::vector<std::uint8_t>>(std::move(image->preview_png));
             entry.image_hash = image->sha256;
@@ -325,7 +454,12 @@ std::optional<smk::core::ClipboardEntry> ClipboardService::create_entry_from_dat
 void ClipboardService::schedule_capture_retry() {
     if (!window_ || capture_retry_state_.attempt() >= ClipboardCaptureRetryState::kMaximumAttempts
         || scheduled_capture_generation_ != capture_retry_state_.generation()) return;
-    SetTimer(window_, kCaptureRetryTimer, kCaptureRetryIntervalMs, nullptr);
+    const UINT delay = capture_retry_state_.delay_ms();
+    capture_retry_due_at_ = GetTickCount64() + delay;
+    if (!SetTimer(window_, kCaptureRetryTimer, delay, nullptr)) {
+        capture_retry_due_at_ = 0;
+        SMK_DIAGNOSTIC_EVENT("clipboard.capture_failed", std::format(L"stage=retry_timer error={}", GetLastError()));
+    }
 }
 
 bool ClipboardService::paste_entry(const smk::core::ClipboardEntry& entry, smk::core::PasteMode requested,
@@ -345,11 +479,12 @@ bool ClipboardService::paste_entry(const smk::core::ClipboardEntry& entry, smk::
     pending_started_ = GetTickCount64();
     pending_clipboard_sequence_ = 0;
     suppress_capture_until_ = pending_started_ + kRetryTimeoutMs + 250;
-    capture_coalescer_.cancel();
-    capture_retry_state_.cancel();
+    cancel_capture_requests();
     paste_target_ = target;
     clipboard_replaced_ = false;
     original_clipboard_.Reset();
+    original_clipboard_was_owned_ = false;
+    original_clipboard_was_complete_ = false;
     KillTimer(window_, kCaptureTimer);
     KillTimer(window_, kCaptureRetryTimer);
     if (!PostMessageW(window_, kAttemptPasteMessage, 0, 0)) {
@@ -410,6 +545,10 @@ bool ClipboardService::attempt_pending_paste() {
                 return false;
             }
             original_clipboard_.Attach(original);
+            original_clipboard_was_owned_ = owns_current_clipboard();
+            const DWORD original_sequence = GetClipboardSequenceNumber();
+            original_clipboard_was_complete_ = original_sequence != 0
+                && original_sequence == last_complete_capture_sequence_;
         }
         auto data = create_clipboard_data_object(entry, mode, plain_text);
         if (!keyboard_input().accepts(input_generation)) { cancel_pending_paste(); return false; }
@@ -444,9 +583,15 @@ bool ClipboardService::attempt_pending_paste() {
 
 void ClipboardService::restore_original_clipboard() noexcept {
     const bool replaced = std::exchange(clipboard_replaced_, false);
+    const bool original_owned = std::exchange(original_clipboard_was_owned_, false);
+    const bool original_complete = std::exchange(original_clipboard_was_complete_, false);
     auto original = std::move(original_clipboard_);
     if (replaced && original && owned_clipboard_ && OleIsCurrentClipboard(owned_clipboard_.Get()) == S_OK) {
-        [[maybe_unused]] const HRESULT result = OleSetClipboard(original.Get());
+        const HRESULT result = OleSetClipboard(original.Get());
+        if (SUCCEEDED(result)) {
+            if (original_owned) owned_clipboard_ = original;
+            if (original_owned || original_complete) last_complete_capture_sequence_ = GetClipboardSequenceNumber();
+        }
         SMK_DIAGNOSTIC_EVENT("clipboard.paste_restore", std::format(
             L"result=0x{:08X}", static_cast<unsigned>(result)));
     }

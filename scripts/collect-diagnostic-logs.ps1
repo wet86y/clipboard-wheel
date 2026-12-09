@@ -65,7 +65,7 @@ try {
     $Summary.Add("")
     $Summary.Add("关键事件计数：")
     $KeyEvents = @($Events | Where-Object {
-        $_.event -match '^(session|process|extended|shell|elevation|single_instance|shutdown)\.'
+        $_.event -match '^(session|process|clipboard|extended|shell|elevation|single_instance|shutdown)\.'
     })
     foreach ($Group in @($KeyEvents | Group-Object event | Sort-Object Name)) {
         $Summary.Add(("{0}={1}" -f $Group.Name, $Group.Count))

@@ -356,16 +356,25 @@ LRESULT AppHost::handle_input_message(UINT message, WPARAM wparam, LPARAM lparam
         switch (wparam) {
         case WTS_SESSION_LOCK:
         case WTS_SESSION_LOGOFF:
+            cancel_wheel_no_action();
+            if (mouse_hook_) mouse_hook_->suspend();
+            if (clipboard_) clipboard_->suspend_capture();
+            break;
         case WTS_CONSOLE_DISCONNECT:
         case WTS_REMOTE_DISCONNECT:
             cancel_wheel_no_action();
             if (mouse_hook_) mouse_hook_->suspend();
+            if (clipboard_) clipboard_->suspend_capture(smk::windows::ClipboardCapturePauseReason::disconnected);
             break;
         case WTS_SESSION_UNLOCK:
         case WTS_SESSION_LOGON:
+            if (mouse_hook_) mouse_hook_->resume();
+            if (clipboard_) clipboard_->resume_capture();
+            break;
         case WTS_CONSOLE_CONNECT:
         case WTS_REMOTE_CONNECT:
             if (mouse_hook_) mouse_hook_->resume();
+            if (clipboard_) clipboard_->resume_capture(smk::windows::ClipboardCapturePauseReason::disconnected);
             break;
         default: break;
         }
@@ -375,8 +384,10 @@ LRESULT AppHost::handle_input_message(UINT message, WPARAM wparam, LPARAM lparam
         if (wparam == PBT_APMSUSPEND) {
             cancel_wheel_no_action();
             if (mouse_hook_) mouse_hook_->suspend();
+            if (clipboard_) clipboard_->suspend_capture(smk::windows::ClipboardCapturePauseReason::power);
         } else if (wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND) {
             if (mouse_hook_) mouse_hook_->resume();
+            if (clipboard_) clipboard_->resume_capture(smk::windows::ClipboardCapturePauseReason::power);
         }
         return TRUE;
     }

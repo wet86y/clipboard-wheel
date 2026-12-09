@@ -26,6 +26,12 @@
 
 Excel（微软表格）已通过生产代码捕获与回放实测，WPS（办公软件）的原报告问题已由用户在外部电脑确认修复。具体格式、资源预算、运行期边界及验证证据见[多图剪贴板兼容设计](../docs/CLIPBOARD_IMAGE_COMPATIBILITY.md)。
 
+`platform/windows/ClipboardService`（剪贴板服务）对图片暂时读取失败进行有限重试，按剪贴板序列与捕获代次取消旧任务；
+锁屏、连接断开和睡眠分别跟踪暂停原因，全部恢复后延迟补读。`platform/windows/ImageClipboardPayload`（图片数据读取与转换）
+在首选格式失败时继续尝试备用格式，并保留可诊断的错误码。图片和服务恢复测试使用独立内存来源与真实窗口定时器，
+不写入用户剪贴板；Windows 10 长时间运行及真实锁屏／睡眠场景仍需实机验收。恢复边界见上述兼容设计，日志使用见
+[诊断排查说明](../docs/DIAGNOSTIC_BUILD.md)。
+
 ## 运行与兼容边界
 
 - 主程序使用 C++20、Win32、Direct2D/DirectWrite、WIC、OLE 和 C++/WinRT，不依赖 .NET 运行时。

@@ -3,6 +3,7 @@
 #include "core/ClipboardHistory.h"
 #include "core/PastePolicy.h"
 #include "platform/windows/KeyboardInput.h"
+#include "platform/windows/ImageClipboardPayload.h"
 
 #include <windows.h>
 #include <objidl.h>
@@ -60,10 +61,26 @@ public:
     void cancel() noexcept { ++generation_; attempt_ = 0; }
     [[nodiscard]] std::uint64_t generation() const noexcept { return generation_; }
     [[nodiscard]] unsigned attempt() const noexcept { return attempt_; }
+    [[nodiscard]] UINT delay_ms() const noexcept {
+        // 六次尝试之间依次等待 100、200、400、500、500 毫秒，给唤醒后的来源留出准备时间。
+        return std::min(500U, 100U << std::min(3U, attempt_ > 0 ? attempt_ - 1 : 0));
+    }
 
 private:
     std::uint64_t generation_ = 0;
     unsigned attempt_ = 0;
+};
+
+struct ClipboardCaptureSource {
+    std::function<HRESULT(IDataObject**)> read; // 捕获取数入口；默认读取系统 OLE（对象链接与嵌入）剪贴板。
+    std::function<DWORD()> sequence; // 当前剪贴板序列号；零表示无法确定。
+    std::function<bool()> contains_image; // 当前是否公布了图片格式；允许测试使用独立内存来源。
+};
+
+enum class ClipboardCapturePauseReason : unsigned {
+    session = 1, // 锁屏或会话断开。
+    power = 2, // 睡眠或休眠。
+    disconnected = 4, // 控制台或远程连接断开，与锁屏状态独立。
 };
 
 [[nodiscard]] inline bool should_capture_as_image(const smk::core::ClipboardEntry& entry) noexcept {
@@ -85,14 +102,17 @@ class ClipboardService final {
 public:
     using ChangedCallback = std::function<void()>;
 
-    ClipboardService(smk::core::ClipboardHistory& history, ChangedCallback changed, bool capture_images);
+    ClipboardService(smk::core::ClipboardHistory& history, ChangedCallback changed, bool capture_images,
+        ClipboardCaptureSource capture_source = {});
     ~ClipboardService();
     ClipboardService(const ClipboardService&) = delete;
     ClipboardService& operator=(const ClipboardService&) = delete;
 
     bool start(HINSTANCE instance);
     void stop();
-    void set_capture_images(bool enabled) noexcept { capture_images_ = enabled; }
+    void set_capture_images(bool enabled) noexcept;
+    void suspend_capture(ClipboardCapturePauseReason reason = ClipboardCapturePauseReason::session) noexcept;
+    void resume_capture(ClipboardCapturePauseReason reason = ClipboardCapturePauseReason::session) noexcept;
     void set_clean_spreadsheet_plain_text(bool enabled, bool remove_line_breaks = false) noexcept {
         clean_spreadsheet_plain_text_ = enabled;
         clean_spreadsheet_line_breaks_ = enabled && remove_line_breaks;
@@ -102,7 +122,7 @@ public:
         InputGeneration generation = keyboard_input().generation());
     void cancel_pending_paste(); // 急停时取消两阶段粘贴，并按需恢复尚未粘贴的剪贴板。
     [[nodiscard]] static std::optional<smk::core::ClipboardEntry> create_entry_from_data_object(
-        IDataObject* data, bool capture_images);
+        IDataObject* data, bool capture_images, ImageReadDiagnostics* diagnostics = nullptr);
 
 private:
     enum class CaptureAttempt { captured, unavailable, busy };
@@ -114,6 +134,8 @@ private:
     static std::wstring make_id();
     CaptureAttempt capture_current_once();
     void schedule_capture_retry();
+    void cancel_capture_requests() noexcept; // 使旧捕获代次及所有捕获定时器失效。
+    [[nodiscard]] bool owns_current_clipboard() const noexcept;
     bool attempt_pending_paste();
     void fail_pending_paste(std::wstring_view stage, DWORD error = ERROR_SUCCESS) noexcept;
     void restore_original_clipboard() noexcept;
@@ -123,6 +145,7 @@ private:
     HWND window_ = nullptr;
     smk::core::ClipboardHistory& history_;
     ChangedCallback changed_;
+    ClipboardCaptureSource capture_source_; // 捕获专用系统访问入口，不改变粘贴及原始对象回放路径。
     bool capture_images_ = false;
     bool clean_spreadsheet_plain_text_ = false;
     bool clean_spreadsheet_line_breaks_ = false; // 换行清洗，仅在父清洗开关开启时生效。
@@ -134,10 +157,19 @@ private:
     InputGeneration pending_input_generation_ = 0; // 发起粘贴时的输入代次。
     DWORD pending_clipboard_sequence_ = 0; // 发出粘贴按键前再次核对的剪贴板序列号。
     bool clipboard_replaced_ = false;
+    bool original_clipboard_was_owned_ = false; // 粘贴前的剪贴板是否由本程序写入。
+    bool original_clipboard_was_complete_ = false; // 粘贴前的内容是否已完整捕获。
     ULONGLONG suppress_capture_until_ = 0;
     ClipboardUpdateCoalescer capture_coalescer_;
     ClipboardCaptureRetryState capture_retry_state_;
     std::uint64_t scheduled_capture_generation_ = 0;
+    DWORD scheduled_capture_sequence_ = 0; // 待重试的剪贴板序列号，避免旧任务读取新复制内容。
+    DWORD last_complete_capture_sequence_ = 0; // 最近完整捕获的序列号，唤醒时避免旧内容重复置顶。
+    bool capture_suspended_ = false; // 会话不可用时暂停读取。
+    unsigned capture_pause_reasons_ = 0; // 尚未解除的会话和电源暂停原因位集合。
+    bool capture_in_progress_ = false; // OLE（对象链接与嵌入）泵消息时禁止递归读取。
+    ULONGLONG capture_retry_due_at_ = 0; // 当前重试的有效到期时刻，零表示未安排。
+    ULONGLONG capture_recovery_due_at_ = 0; // 当前恢复补读的有效到期时刻，过滤取消后残留的消息。
     Microsoft::WRL::ComPtr<IDataObject> owned_clipboard_;
     Microsoft::WRL::ComPtr<IDataObject> original_clipboard_;
 };
