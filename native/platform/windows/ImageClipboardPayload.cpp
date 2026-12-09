@@ -1,4 +1,5 @@
 #include "platform/windows/ImageClipboardPayload.h"
+#include "platform/windows/NativeClipboardPayload.h"
 
 #include <bcrypt.h>
 #include <wincodec.h>
@@ -433,7 +434,11 @@ ComPtr<IDataObject> create_clipboard_data_object(
     std::optional<std::wstring> plain_text_override) {
     if (entry.is_image_content && entry.has_image()) {
         const auto payload = normalize_png_payload(entry.image_bytes());
-        return payload ? create_image_data_object(*payload) : ComPtr<IDataObject>{};
+        if (!payload) return {};
+        auto fallback = create_image_data_object(*payload);
+        return entry.has_native_image_payload()
+            ? create_native_image_data_object(entry.native_image_payload, fallback.Get())
+            : fallback;
     }
     ComPtr<IDataObject> result;
     result.Attach(new TextDataObject(entry, mode, std::move(plain_text_override)));

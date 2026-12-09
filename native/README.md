@@ -20,6 +20,12 @@
 
 具体交互、显示层级、旧配置迁移和测试边界见[设置轮盘设计](../docs/QUICK_SETTINGS_WHEEL_DESIGN.md)，用户操作见[使用说明](../docs/用户使用说明.md)，输入取消约束见[输入复位](../docs/INPUT_RECOVERY.md)。
 
+## 多图剪贴板兼容
+
+图片捕获开启时，`platform/windows/NativeClipboardPayload`（原始剪贴板格式捕获与回放）为图片历史保存可独立重建的应用对象数据。回放优先公开原始格式，并保留原有位图回退；不需要安装办公软件加载项或依赖其自动化接口。当前复制仍有效时直接复用系统剪贴板，历史去重同时考虑对象数据和图片摘要。
+
+Excel（微软表格）已通过生产代码捕获与回放实测，WPS（办公软件）的原报告问题已由用户在外部电脑确认修复。具体格式、资源预算、运行期边界及验证证据见[多图剪贴板兼容设计](../docs/CLIPBOARD_IMAGE_COMPATIBILITY.md)。
+
 ## 运行与兼容边界
 
 - 主程序使用 C++20、Win32、Direct2D/DirectWrite、WIC、OLE 和 C++/WinRT，不依赖 .NET 运行时。

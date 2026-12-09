@@ -8,6 +8,13 @@ namespace smk::core {
 ClipboardHistory::ClipboardHistory(std::size_t capacity) : capacity_(std::max<std::size_t>(1, capacity)) {}
 
 bool ClipboardHistory::same_payload(const ClipboardEntry& left, const ClipboardEntry& right) noexcept {
+    // 同一预览图可能对应不同的独立对象、组合或排版，不能只按像素摘要去重。
+    if (left.has_native_image_payload() || right.has_native_image_payload()) {
+        return left.has_native_image_payload() && right.has_native_image_payload()
+            && !left.native_image_payload->sha256.empty()
+            && left.native_image_payload->sha256 == right.native_image_payload->sha256
+            && left.image_hash == right.image_hash;
+    }
     if (!left.image_hash.empty() || !right.image_hash.empty()) return left.image_hash == right.image_hash;
     return left.plain_text == right.plain_text && left.html_text == right.html_text && left.rtf_text == right.rtf_text
         && left.csv_text == right.csv_text && left.tsv_text == right.tsv_text;

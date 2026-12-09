@@ -335,6 +335,17 @@ int main() {
     expect(!smk::windows::should_capture_as_image(mixed_image),
         "spreadsheet payloads still suppress accidental image capture");
 
+    // 只复用同一次、尚未被后续复制覆盖的图片剪贴板，不按图片像素推测来源。
+    auto current_image = mixed_image;
+    current_image.source_clipboard_sequence = 123;
+    expect(smk::windows::can_reuse_current_image_clipboard(current_image, 123),
+        "the latest image can paste its untouched original object formats");
+    expect(!smk::windows::can_reuse_current_image_clipboard(current_image, 124),
+        "a later clipboard copy cannot be mistaken for the selected image");
+    current_image.source_clipboard_sequence = 0;
+    expect(!smk::windows::can_reuse_current_image_clipboard(current_image, 0),
+        "imported images without a source sequence require a replay payload");
+
     smk::core::ClipboardEntry rich_text;
     rich_text.id = L"rich";
     rich_text.plain_text = L"中文 text";

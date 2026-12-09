@@ -2,6 +2,7 @@
 
 #include "core/PastePolicy.h"
 #include "platform/windows/ImageClipboardPayload.h"
+#include "platform/windows/NativeClipboardPayload.h"
 #include "platform/windows/DiagnosticLog.h"
 
 #include <objidl.h>
@@ -195,12 +196,18 @@ LRESULT ClipboardService::handle_message(UINT message, WPARAM wparam, LPARAM lpa
             fail_pending_paste(L"input_cancelled", ERROR_CANCELLED);
         } else if (!paste_target_ || !IsWindow(paste_target_) || GetForegroundWindow() != paste_target_) {
             fail_pending_paste(L"target_changed", ERROR_INVALID_WINDOW_HANDLE);
+        // 自有对象的延迟渲染也可能推进序列号；回放时检查所有权，免写入时核对序列。
+        } else if (clipboard_replaced_
+            ? (!owned_clipboard_ || OleIsCurrentClipboard(owned_clipboard_.Get()) != S_OK)
+            : (pending_clipboard_sequence_ != 0 && GetClipboardSequenceNumber() != pending_clipboard_sequence_)) {
+            fail_pending_paste(L"clipboard_changed", ERROR_CANCELLED);
         } else if (!send_ctrl_v(pending_input_generation_)) {
             fail_pending_paste(L"send_input", GetLastError());
         } else {
             original_clipboard_.Reset();
             clipboard_replaced_ = false;
             paste_target_ = nullptr;
+            pending_clipboard_sequence_ = 0;
         }
         return 0;
     }
@@ -256,6 +263,7 @@ bool ClipboardService::capture_current() {
 }
 
 ClipboardService::CaptureAttempt ClipboardService::capture_current_once() {
+    const DWORD sequence = GetClipboardSequenceNumber();
     IDataObject* raw = nullptr;
     const HRESULT clipboard_result = OleGetClipboard(&raw);
     if (clipboard_result == CLIPBRD_E_CANT_OPEN) return CaptureAttempt::busy;
@@ -264,6 +272,10 @@ ClipboardService::CaptureAttempt ClipboardService::capture_current_once() {
 
     auto entry = create_entry_from_data_object(data.get(), capture_images_);
     if (!entry) return CaptureAttempt::unavailable;
+    const DWORD completed_sequence = GetClipboardSequenceNumber();
+    // OLE（对象链接与嵌入）取数可能泵消息；复制已变更时重试，避免混用两次内容。
+    if (sequence != 0 && completed_sequence != sequence) return CaptureAttempt::busy;
+    if (entry->is_image_content) entry->source_clipboard_sequence = completed_sequence;
     entry->id = make_id();
     history_.add_or_promote(std::move(*entry));
     if (changed_) changed_();
@@ -296,6 +308,14 @@ std::optional<smk::core::ClipboardEntry> ClipboardService::create_entry_from_dat
         }
     }
     entry.is_image_content = should_capture_as_image(entry);
+    if (entry.is_image_content) {
+        entry.native_image_payload = capture_native_image_payload(data);
+        if (entry.has_native_image_payload()) {
+            SMK_DIAGNOSTIC_EVENT("clipboard.native_image_capture",
+                std::format(L"formats={} bytes={}", entry.native_image_payload->formats.size(),
+                    entry.native_image_payload->total_bytes));
+        }
+    }
     entry.display_text = entry.is_image_content ? L"[图片]" : entry.plain_text.substr(0, std::min<std::size_t>(entry.plain_text.size(), 80));
     if (entry.plain_text.empty() && entry.html_text.empty() && entry.rtf_text.empty()
         && entry.csv_text.empty() && !entry.has_image()) return std::nullopt;
@@ -323,6 +343,7 @@ bool ClipboardService::paste_entry(const smk::core::ClipboardEntry& entry, smk::
     pending_plain_text_ = smk::core::paste_plain_text(
         entry, clean_spreadsheet_plain_text_, clean_spreadsheet_line_breaks_);
     pending_started_ = GetTickCount64();
+    pending_clipboard_sequence_ = 0;
     suppress_capture_until_ = pending_started_ + kRetryTimeoutMs + 250;
     capture_coalescer_.cancel();
     capture_retry_state_.cancel();
@@ -363,7 +384,8 @@ bool ClipboardService::attempt_pending_paste() {
     }
     const bool requires_formatted = smk::core::requires_formatted_clipboard_payload(
         entry, mode);
-    bool written = !requires_formatted && clipboard_already_has_plain_text(entry);
+    bool written = can_reuse_current_image_clipboard(entry, GetClipboardSequenceNumber())
+        || (!requires_formatted && clipboard_already_has_plain_text(entry));
     if (!keyboard_input().accepts(input_generation) || !pending_entry_
         || pending_input_generation_ != input_generation) {
         cancel_pending_paste();
@@ -402,6 +424,7 @@ bool ClipboardService::attempt_pending_paste() {
     }
     if (!keyboard_input().accepts(input_generation)) { cancel_pending_paste(); return false; }
     if (written) {
+        pending_clipboard_sequence_ = GetClipboardSequenceNumber();
         suppress_capture_until_ = GetTickCount64() + 300;
         pending_entry_.reset(); KillTimer(window_, kRetryTimer);
         if (!SetTimer(window_, kSendPasteTimer, kRetryIntervalMs, nullptr)) {
@@ -441,6 +464,7 @@ void ClipboardService::fail_pending_paste(std::wstring_view stage, DWORD error) 
     }
     pending_entry_.reset();
     pending_plain_text_.clear();
+    pending_clipboard_sequence_ = 0;
     paste_target_ = nullptr;
     restore_original_clipboard();
     (void)stage;

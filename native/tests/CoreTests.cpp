@@ -348,6 +348,10 @@ void history_tests() {
         std::vector<std::uint8_t>(4U * 1024U * 1024U, static_cast<std::uint8_t>(0x5A)));
     image.preview_image_png_bytes = std::make_shared<const std::vector<std::uint8_t>>(
         std::vector<std::uint8_t>(1024U, static_cast<std::uint8_t>(0x2A)));
+    auto native_payload = std::make_shared<smk::core::ClipboardNativePayload>();
+    native_payload->sha256 = L"native-object-A";
+    native_payload->formats.emplace_back();
+    image.native_image_payload = native_payload;
     const auto original = image.image_png_bytes.get();
     const auto preview = image.preview_image_png_bytes.get();
     history.add_or_promote(std::move(image));
@@ -355,8 +359,34 @@ void history_tests() {
     const auto wheel_slots = smk::core::build_wheel_slots(snapshot, 4, true);
     expect(snapshot.front().image_png_bytes.get() == original
         && snapshot.front().preview_image_png_bytes.get() == preview
-        && wheel_slots.front().entry->image_png_bytes.get() == original,
+        && wheel_slots.front().entry->image_png_bytes.get() == original
+        && wheel_slots.front().entry->native_image_payload.get() == native_payload.get(),
         "history and wheel snapshots share immutable image bytes instead of copying large payloads");
+
+    // 相同预览不代表相同对象；原始对象摘要参与历史去重，普通图片继续保留。
+    smk::core::ClipboardHistory object_history(5);
+    auto first_object = snapshot.front();
+    first_object.id = L"object-A";
+    first_object.image_hash = L"same-preview";
+    object_history.add_or_promote(first_object);
+    auto second_object = first_object;
+    second_object.id = L"object-B";
+    auto different_payload = std::make_shared<smk::core::ClipboardNativePayload>(*native_payload);
+    different_payload->sha256 = L"native-object-B";
+    second_object.native_image_payload = different_payload;
+    object_history.add_or_promote(second_object);
+    expect(object_history.entries().size() == 2,
+        "identical image previews retain different native object payloads");
+    first_object.id = L"object-A-recopy";
+    object_history.add_or_promote(first_object);
+    expect(object_history.entries().size() == 2 && object_history.entries().front().id == first_object.id,
+        "matching native payload and preview promote the existing history item");
+    auto flattened_image = first_object;
+    flattened_image.id = L"flattened-image";
+    flattened_image.native_image_payload.reset();
+    object_history.import_backfill(flattened_image);
+    expect(object_history.entries().size() == 3,
+        "flattened system history cannot replace an editable image object snapshot");
 }
 
 void paste_tests() {

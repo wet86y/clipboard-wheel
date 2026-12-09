@@ -70,6 +70,13 @@ private:
     return entry.has_image() && !entry.looks_like_spreadsheet;
 }
 
+// 只复用仍对应同一次复制的原始图片剪贴板，保留无法物化的应用私有格式。
+[[nodiscard]] inline bool can_reuse_current_image_clipboard(
+    const smk::core::ClipboardEntry& entry, DWORD current_sequence) noexcept {
+    return entry.is_image_content && entry.source_clipboard_sequence != 0
+        && entry.source_clipboard_sequence == current_sequence;
+}
+
 [[nodiscard]] inline bool should_retry_clipboard_flush(HRESULT result, unsigned attempt) noexcept {
     return attempt < 6 && (result == CLIPBRD_E_CANT_OPEN || result == CLIPBRD_E_CANT_CLOSE);
 }
@@ -125,6 +132,7 @@ private:
     ULONGLONG pending_started_ = 0;
     HWND paste_target_ = nullptr;
     InputGeneration pending_input_generation_ = 0; // 发起粘贴时的输入代次。
+    DWORD pending_clipboard_sequence_ = 0; // 发出粘贴按键前再次核对的剪贴板序列号。
     bool clipboard_replaced_ = false;
     ULONGLONG suppress_capture_until_ = 0;
     ClipboardUpdateCoalescer capture_coalescer_;
