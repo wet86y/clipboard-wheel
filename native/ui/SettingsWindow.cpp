@@ -16,6 +16,7 @@
 #include <shobjidl.h>
 #include <uxtheme.h>
 #include <windowsx.h>
+#include <wrl/implements.h>
 
 #include <algorithm>
 #include <array>
@@ -26,6 +27,7 @@
 #include <memory>
 #include <numeric>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace smk::ui {
@@ -53,6 +55,112 @@ constexpr UINT kUpdateStateMessage = WM_APP + 52;
 constexpr UINT kSwitchAnimationFrameMs = 15;
 constexpr double kSwitchAnimationDurationMs = 110.0;
 constexpr double kCircleCornerRadius = 10.0;
+// 复用 Windows 原生确认按钮，让普通文件选择窗口也能确认单个目录。
+class ShortcutPickerEvents final : public Microsoft::WRL::RuntimeClass<
+    Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
+    IFileDialogEvents> {
+public:
+    void attach(IFileOpenDialog* dialog) noexcept { dialog_ = dialog; }
+    [[nodiscard]] const std::wstring& folder_path() const noexcept { return folder_path_; }
+    void detach() noexcept {
+        if (window_) RemoveWindowSubclass(window_, dialog_proc, 1);
+        window_ = nullptr;
+        dialog_ = nullptr;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnFileOk(IFileDialog*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnFolderChanging(IFileDialog* dialog, IShellItem* folder) override {
+        if (pending_folder_.empty()) return S_OK;
+        const auto pending = std::exchange(pending_folder_, {});
+        PWSTR raw = nullptr;
+        if (FAILED(folder->GetDisplayName(SIGDN_FILESYSPATH, &raw))) return S_OK;
+        std::error_code error;
+        const bool matches = std::filesystem::equivalent(pending, raw, error);
+        CoTaskMemFree(raw);
+        if (!matches || error) return S_OK;
+        folder_path_ = pending;
+        const auto closed = dialog->Close(S_OK);
+        if (FAILED(closed)) { folder_path_.clear(); return S_OK; }
+        return E_ABORT;
+    }
+    HRESULT STDMETHODCALLTYPE OnFolderChange(IFileDialog* dialog) override {
+        if (!window_) {
+            Microsoft::WRL::ComPtr<IOleWindow> native_window;
+            if (FAILED(dialog->QueryInterface(IID_PPV_ARGS(native_window.GetAddressOf())))
+                || FAILED(native_window->GetWindow(&window_))
+                || !SetWindowSubclass(window_, dialog_proc, 1, reinterpret_cast<DWORD_PTR>(this))) {
+                window_ = nullptr;
+                (void)dialog->Close(E_FAIL);
+                return S_OK;
+            }
+        }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnSelectionChange(IFileDialog*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnShareViolation(IFileDialog*, IShellItem*, FDE_SHAREVIOLATION_RESPONSE* response) override {
+        *response = FDESVR_DEFAULT;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnTypeChange(IFileDialog*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnOverwrite(IFileDialog*, IShellItem*, FDE_OVERWRITE_RESPONSE* response) override {
+        *response = FDEOR_DEFAULT;
+        return S_OK;
+    }
+
+private:
+    static LRESULT CALLBACK dialog_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam,
+        UINT_PTR, DWORD_PTR context) {
+        auto* self = reinterpret_cast<ShortcutPickerEvents*>(context);
+        if (message == WM_COMMAND && LOWORD(wparam) == IDOK) {
+            if (self->preparing_folder_) return 0;
+            // 双击目录继续使用原生导航；仅确认按钮或回车提交目录。
+            const HWND confirm = GetDlgItem(window, IDOK);
+            const HWND focus = GetFocus();
+            const HWND filename = GetDlgItem(window, 1148); // Windows 原生文件名输入控件编号。
+            const bool filename_focused = filename && (focus == filename || IsChild(filename, focus));
+            const bool confirming = (confirm && HIWORD(wparam) == BN_CLICKED
+                && (reinterpret_cast<HWND>(lparam) == confirm || focus == confirm))
+                || (filename_focused && (GetKeyState(VK_RETURN) & 0x8000) != 0);
+            if (confirming) self->prepare_folder();
+            if (!IsWindow(window)) return 0;
+        }
+        if (message == WM_NCDESTROY) self->detach();
+        return DefSubclassProc(window, message, wparam, lparam);
+    }
+
+    void prepare_folder() {
+        if (preparing_folder_ || !dialog_) return;
+        preparing_folder_ = true;
+        struct ResetPreparing {
+            bool& active; // 本次路径解析期间的重入保护状态。
+            ~ResetPreparing() { active = false; }
+        } reset{preparing_folder_};
+        const Microsoft::WRL::ComPtr<IFileOpenDialog> dialog = dialog_;
+        const HWND window = window_;
+        pending_folder_.clear();
+        Microsoft::WRL::ComPtr<IShellItemArray> items;
+        Microsoft::WRL::ComPtr<IShellItem> item;
+        DWORD count = 0;
+        PWSTR raw = nullptr;
+        const auto got_items = dialog->GetSelectedItems(items.GetAddressOf());
+        if (FAILED(got_items)
+            || FAILED(items->GetCount(&count)) || count != 1
+            || FAILED(items->GetItemAt(0, item.GetAddressOf()))
+            || FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &raw))) return;
+        const std::wstring path(raw);
+        CoTaskMemFree(raw);
+        std::error_code error;
+        const bool directory = std::filesystem::is_directory(path, error);
+        if (directory && !error && window_ == window && dialog_ == dialog.Get() && IsWindow(window))
+            pending_folder_ = path;
+    }
+
+    HWND window_ = nullptr; // 显示期间的原生选择窗口，用于接收现有确认按钮的消息。
+    IFileOpenDialog* dialog_ = nullptr; // 借用显示期间有效的对话框指针，不形成引用环。
+    bool preparing_folder_ = false; // 防止路径解析泵送消息时重复提交。
+    std::wstring pending_folder_; // 原生确认动作即将导航的目录，在目录切换回调中完成提交。
+    std::wstring folder_path_; // 已确认的目录；原生 Close（关闭）后不能通过 GetResult（取结果）读取。
+};
 
 constexpr unsigned kBackground = 0x06101F;
 constexpr unsigned kTop = 0x0A1729;
@@ -1744,18 +1852,52 @@ void SettingsWindow::record_hotkey(WPARAM key, LPARAM key_data) {
 void SettingsWindow::choose_shortcut() {
     auto& slot = settings_.wheel.extended_wheel.slots[static_cast<std::size_t>(selected_slot_)];
     if (!slot.shortcut_path.empty()) { slot.shortcut_path.clear(); slot.browser_launch_url.clear(); update_slot_editor(); return; }
+    const int slot_index = selected_slot_;
+    const auto report_error = [this] {
+        MessageBoxW(window_, L"无法打开文件和文件夹选择窗口。", L"超级中键", MB_OK | MB_ICONWARNING);
+    };
     Microsoft::WRL::ComPtr<IFileOpenDialog> dialog;
-    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(dialog.GetAddressOf())))) return;
-    COMDLG_FILTERSPEC filters[]{{L"Windows 快捷方式", L"*.lnk"}};
-    dialog->SetFileTypes(1, filters); dialog->SetTitle(L"选择应用快捷方式");
-    if (FAILED(dialog->Show(window_))) return;
-    Microsoft::WRL::ComPtr<IShellItem> item; PWSTR path = nullptr;
-    if (SUCCEEDED(dialog->GetResult(item.GetAddressOf())) && SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
-        accept_shortcut_path(path); CoTaskMemFree(path);
+    const auto events = Microsoft::WRL::Make<ShortcutPickerEvents>();
+    FILEOPENDIALOGOPTIONS options{};
+    const COMDLG_FILTERSPEC filters[]{
+        {L"所有文件", L"*.*"},
+        {L"程序和脚本", L"*.exe;*.com;*.bat;*.cmd"},
+        {L"Windows 快捷方式", L"*.lnk"},
+    };
+    if (!events || FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+            IID_PPV_ARGS(dialog.GetAddressOf())))
+        || FAILED(dialog->GetOptions(&options))
+        || FAILED(dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST
+            | FOS_PATHMUSTEXIST | FOS_NODEREFERENCELINKS))
+        || FAILED(dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters))
+        || FAILED(dialog->SetFileTypeIndex(1))
+        || FAILED(dialog->SetTitle(L"选择程序、文件或文件夹"))
+        || FAILED(dialog->SetOkButtonLabel(L"选择"))) {
+        report_error(); return;
     }
+    DWORD cookie = 0;
+    events->attach(dialog.Get());
+    if (FAILED(dialog->Advise(events.Get(), &cookie))) { report_error(); return; }
+    const HRESULT shown = dialog->Show(window_);
+    events->detach();
+    (void)dialog->Unadvise(cookie);
+    if (shown == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return;
+    if (FAILED(shown)) { report_error(); return; }
+    // 模态窗口期间，普通权限拖放辅助窗口可能已完成导入；保留先完成的绑定。
+    if (selected_slot_ != slot_index || !slot.shortcut_path.empty()) return;
+    if (!events->folder_path().empty()) { accept_shortcut_path(events->folder_path()); return; }
+    Microsoft::WRL::ComPtr<IShellItem> item;
+    PWSTR path = nullptr;
+    if (FAILED(dialog->GetResult(item.GetAddressOf())) || FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+        report_error(); return;
+    }
+    accept_shortcut_path(path);
+    CoTaskMemFree(path);
 }
 
 void SettingsWindow::accept_shortcut_path(const std::wstring& path) {
+    const auto& slot = settings_.wheel.extended_wheel.slots[static_cast<std::size_t>(selected_slot_)];
+    if (slot.mode != L"shortcut" || !slot.shortcut_path.empty()) return;
     if (!smk::windows::is_valid_shortcut_drop_path(path)) return;
     auto accepted_path = path;
     const auto source = std::filesystem::path(path);

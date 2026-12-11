@@ -1,16 +1,22 @@
 #include "ui/SettingsWindow.h"
+#include "platform/windows/ExtendedActionExecutor.h"
+#include "platform/windows/ManagedShortcutStore.h"
 #include "platform/windows/ShortcutDropTarget.h"
 
 #include <windows.h>
 #include <windowsx.h>
 #include <commctrl.h>
 #include <ole2.h>
+#include <shobjidl.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 
 namespace {
@@ -31,6 +37,190 @@ HWND child_with_id(HWND parent, int id) {
         return TRUE;
     }, reinterpret_cast<LPARAM>(&search));
     return result;
+}
+
+struct ShortcutDialogTest {
+    HWND owner; // 本用例的设置窗口。
+    const std::wstring& path; // 要输入的完整目标路径。
+    bool cancel; // 输入路径后是否按取消按钮。
+    ULONGLONG deadline = GetTickCount64() + 5'000; // 关闭未响应对话框的时刻。
+    UINT_PTR timer = 0; // 对话框运行期间的线程计时器编号。
+    bool entered_path = false; // 文件名框已填写目标路径。
+    bool clicked = false; // 已向原生按钮投递点击消息。
+    bool timed_out = false; // 对话框是否因超过等待时间而关闭。
+    static inline thread_local ShortcutDialogTest* active = nullptr; // 当前线程运行的选择框用例。
+
+    static void CALLBACK tick(HWND, UINT, UINT_PTR timer, DWORD) {
+        if (!active || active->timer != timer) return;
+        auto& request = *active;
+        request.timed_out = GetTickCount64() >= request.deadline;
+        if (request.clicked && !request.timed_out) return;
+        EnumThreadWindows(GetCurrentThreadId(), [](HWND window, LPARAM context) -> BOOL {
+            auto& request = *reinterpret_cast<ShortcutDialogTest*>(context);
+            HWND owner = GetWindow(window, GW_OWNER);
+            if (request.timed_out) {
+                // 只关闭本次设置窗口拥有的对话框，包括原生框可能弹出的验证提示。
+                while (owner && owner != request.owner) owner = GetWindow(owner, GW_OWNER);
+                if (owner == request.owner && IsWindowVisible(window)) PostMessageW(window, WM_CLOSE, 0, 0);
+                return TRUE;
+            }
+            if (owner != request.owner || !IsWindowVisible(window)) return TRUE;
+            wchar_t title[64]{};
+            GetWindowTextW(window, title, static_cast<int>(std::size(title)));
+            if (wcscmp(title, L"选择程序、文件或文件夹") != 0) return TRUE;
+
+            constexpr int filename_id = 1148; // 原生文件名组合框的控件编号。
+            const HWND filename = child_with_id(window, filename_id);
+            const HWND button = GetDlgItem(window, request.cancel ? IDCANCEL : IDOK);
+            if (!filename || !button) return TRUE;
+            if (!request.entered_path) {
+                wchar_t class_name[32]{};
+                GetClassNameW(filename, class_name, static_cast<int>(std::size(class_name)));
+                const HWND edit = wcscmp(class_name, L"Edit") == 0 ? filename
+                    : reinterpret_cast<HWND>(SendMessageW(filename, CBEM_GETEDITCONTROL, 0, 0));
+                if (!edit) return TRUE;
+                SetActiveWindow(window);
+                SetFocus(edit);
+                request.entered_path = SetWindowTextW(edit, request.path.c_str()) != FALSE;
+                return FALSE;
+            }
+            if (!IsWindowEnabled(button)) return TRUE;
+            // 由系统按钮发送点击通知，覆盖原生确认到设置窗口导入的完整路径。
+            request.clicked = PostMessageW(button, BM_CLICK, 0, 0) != FALSE;
+            return FALSE;
+        }, reinterpret_cast<LPARAM>(&request));
+    }
+};
+
+void shortcut_picker_tests() {
+    namespace fs = std::filesystem;
+    GUID guid{};
+    wchar_t unique[40]{};
+    std::error_code error;
+    const auto temporary = fs::temp_directory_path(error);
+    if (error || FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(guid, unique, static_cast<int>(std::size(unique)))) {
+        expect(false, "为原生选择测试生成独立的临时路径");
+        return;
+    }
+    const auto root = temporary / (std::wstring(L"smk-picker-") + unique);
+    if (!fs::create_directory(root, error)) {
+        expect(false, "创建原生选择测试临时目录");
+        return;
+    }
+    struct RemoveTestDirectory {
+        const fs::path& path; // 仅删除本用例独自创建的临时目录。
+        ~RemoveTestDirectory() { std::error_code ignored; fs::remove_all(path, ignored); }
+    } cleanup{root};
+
+    const std::wstring marker = L" 原生选择测试 " + std::wstring(unique);
+    const auto folder = root / (L"中文 文件夹" + marker);
+    const auto document = root / (L"普通文件" + marker + L".txt");
+    const auto extensionless = root / (L"无扩展名" + marker);
+    const auto program = root / (L"测试程序" + marker + L".exe");
+    const auto external_link = root / (L"外部快捷方式" + marker + L".lnk");
+    wchar_t test_executable[MAX_PATH]{};
+    const DWORD executable_size = GetModuleFileNameW(nullptr, test_executable, static_cast<DWORD>(std::size(test_executable)));
+    if (!fs::create_directory(folder, error) || !std::ofstream(document) || !std::ofstream(extensionless)
+        || !executable_size || executable_size >= std::size(test_executable)
+        || !fs::copy_file(test_executable, program, error)) {
+        expect(false, "准备中文目录、普通文件、无扩展名文件和测试程序");
+        return;
+    }
+    constexpr wchar_t arguments[] = L"--picker-regression \"带 空格\"";
+    Microsoft::WRL::ComPtr<IShellLinkW> link;
+    Microsoft::WRL::ComPtr<IPersistFile> persist;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(link.GetAddressOf())))
+        || FAILED(link.As(&persist)) || FAILED(link->SetPath(program.c_str()))
+        || FAILED(link->SetArguments(arguments)) || FAILED(persist->Save(external_link.c_str(), TRUE))) {
+        expect(false, "准备带自定义参数的外部 Windows 快捷方式");
+        return;
+    }
+
+    smk::core::AppSettings model;
+    model.wheel.extended_wheel.slots[0].mode = L"shortcut";
+    std::optional<smk::core::AppSettings> saved;
+    smk::ui::SettingsWindow settings;
+    if (!settings.create(GetModuleHandleW(nullptr), [&](const smk::core::AppSettings& draft) {
+            saved = draft;
+            return saved;
+        }, nullptr, L"原生选择测试")) {
+        expect(false, "创建原生选择测试设置窗口");
+        return;
+    }
+    settings.show(model);
+    HWND window = nullptr;
+    EnumThreadWindows(GetCurrentThreadId(), [](HWND candidate, LPARAM context) -> BOOL {
+        wchar_t class_name[64]{};
+        GetClassNameW(candidate, class_name, static_cast<int>(std::size(class_name)));
+        if (!IsWindowVisible(candidate) || wcscmp(class_name, L"SuperMiddleKeyNativeSettings") != 0) return TRUE;
+        *reinterpret_cast<HWND*>(context) = candidate;
+        return FALSE;
+    }, reinterpret_cast<LPARAM>(&window));
+    if (!window) {
+        expect(false, "定位原生选择测试的设置窗口");
+        return;
+    }
+    const HWND tab = FindWindowExW(window, nullptr, WC_TABCONTROLW, nullptr);
+    const HWND action = child_with_id(window, 2035);
+    if (!tab || !action) {
+        expect(false, "定位原生选择测试的设置窗口和轮盘槽位");
+        return;
+    }
+    const auto show_wheel = [&](const smk::core::AppSettings& model) {
+        settings.show(model);
+        TabCtrl_SetCurSel(tab, 1);
+        NMHDR notification{tab, static_cast<UINT_PTR>(GetDlgCtrlID(tab)), TCN_SELCHANGE};
+        SendMessageW(window, WM_NOTIFY, notification.idFrom, reinterpret_cast<LPARAM>(&notification));
+        pump();
+    };
+    smk::windows::ManagedShortcutStore store;
+    const auto verify = [&](const fs::path& target, bool cancel, const char* message) {
+        show_wheel(model);
+        saved.reset();
+        const auto target_path = target.wstring();
+        ShortcutDialogTest request{window, target_path, cancel};
+        ShortcutDialogTest::active = &request;
+        request.timer = SetTimer(nullptr, 0, 50, ShortcutDialogTest::tick);
+        if (request.timer) {
+            SendMessageW(GetParent(action), WM_COMMAND,
+                MAKEWPARAM(GetDlgCtrlID(action), BN_CLICKED), reinterpret_cast<LPARAM>(action));
+            KillTimer(nullptr, request.timer);
+        }
+        ShortcutDialogTest::active = nullptr;
+        SendMessageW(window, WM_COMMAND, MAKEWPARAM(2001, BN_CLICKED), 0);
+        expect(request.timer && request.clicked && !request.timed_out && saved.has_value(), message);
+        if (!saved) return;
+
+        const auto& binding = saved->wheel.extended_wheel.slots[0];
+        const auto& shortcut = binding.shortcut_path;
+        if (cancel) {
+            expect(shortcut.empty(), "取消原生选择后保存仍保留空槽位");
+        } else if (target == external_link) {
+            const auto resolved = smk::windows::resolve_shortcut(shortcut);
+            expect(shortcut == external_link.wstring() && resolved && resolved->arguments == arguments,
+                "原生选择保留外部快捷方式原路径和启动参数");
+        } else {
+            const auto resolved = smk::windows::resolve_shortcut(shortcut);
+            std::error_code comparison_error;
+            expect(binding.enabled && store.is_managed(shortcut) && resolved
+                && fs::equivalent(target, fs::path(resolved->target_path), comparison_error), message);
+        }
+
+        if (!cancel && target == folder && !shortcut.empty()) {
+            show_wheel(*saved);
+            wchar_t button_text[16]{};
+            GetWindowTextW(action, button_text, static_cast<int>(std::size(button_text)));
+            expect(wcscmp(button_text, L"清除") == 0, "重新打开设置后文件夹绑定仍然显示为已选择");
+        }
+        // 仅清理本次测试创建并保存的受管快捷方式，不扫描其他用户绑定。
+        if (fs::path(shortcut).stem().wstring().ends_with(marker)) store.reconcile(*saved, {}, {});
+    };
+    verify(folder, false, "使用原生确认按钮将中文空格目录绑定为受管快捷方式");
+    verify(document, false, "使用原生确认按钮绑定普通文件");
+    verify(extensionless, false, "默认文件筛选允许绑定无扩展名文件");
+    verify(program, false, "使用原生确认按钮绑定测试程序");
+    verify(external_link, false, "使用原生确认按钮选择带参数的外部快捷方式");
+    verify(folder, true, "填入目录后取消原生选择框");
 }
 
 bool client_has_drawn_pixels(HWND window) {
@@ -268,6 +458,7 @@ int main() {
     layout_contract_tests();
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (FAILED(OleInitialize(nullptr))) return EXIT_FAILURE;
+    shortcut_picker_tests();
     bool saved = false;
     bool allow_save = true;
     smk::core::AppSettings saved_settings;
