@@ -7,9 +7,11 @@
 - [ ] 根目录只维护 `native`、`shared`、`scripts`、`docs`、`assets` 等当前结构；没有恢复托管源码或历史构建目录。
 - [ ] `SMK_VERSION`、标签和准备资产版本完全一致。
 
-## 自动化门禁
+## 本地自动化门禁
 
-- [ ] 运行 `.\scripts\run-self-check.ps1`。
+- [ ] 在现有本地项目目录运行 `.\scripts\run-self-check.ps1`，不为发布擅自创建工作区或分支。
+- [ ] 发布程序来自待发布提交的本地构建；未使用 GitHub Actions（GitHub 自动化工作流）或其他远端构建产物。
+- [ ] 未新增、恢复或启用 GitHub 构建工作流；GitHub 构建结果不作为发布门禁。
 - [ ] Release 与 RelWithDebInfo 的全部 CTest 通过。
 - [ ] 两种配置的 `--verify-release` 返回 0，诊断配置生成 PDB。
 - [ ] `artifacts\超级中键-win-x64` 只包含 `超级中键.exe`。
@@ -25,6 +27,7 @@
 
 ## 发布
 
+- [ ] 通过本地 `prepare-release-assets.ps1`（发布资产准备脚本）准备同一源码提交的产物，再通过本地 `publish-release.ps1`（发布资产上传脚本）上传；源码推送不能代替本地构建与验证。
 - [ ] Release 资产包含项目许可证、NOTICE、第三方声明和 DesktopUpdateKit MIT 文本。
 - [ ] 只有明确发布时运行 `.\scripts\publish-release.ps1 -Version <version> -Finalize`；上传完成后脚本自动执行轻量在线门禁。
 - [ ] 在线门禁核对 GitHub 资产名称、数量、大小、`uploaded` 状态和服务器端 SHA-256 digest，并读取公开的 `latest/update.json` 与 `.sha256`。

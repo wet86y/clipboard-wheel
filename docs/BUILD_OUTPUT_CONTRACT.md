@@ -18,5 +18,7 @@
 3. 不创建 `artifacts\*-debug-*`、第二套测试包或源码目录内的 `bin/obj`。
 4. RelWithDebInfo 保持优化和真实动画时序；Release 编译掉高频诊断代码。
 5. `scripts\run-self-check.ps1` 是仓库统一门禁，必须同时验证两种配置和正式包。
+6. GitHub 发布资产必须来自当前本地源码提交的构建，并在本地通过完整门禁后准备、上传；不得使用 GitHub Actions（GitHub 自动化工作流）或其他远端构建产物。
+7. 仓库不保留或启用 GitHub 自动编译、打包、上传构建产物的工作流。源码推送和版本标签创建均不替代本地构建与验证；上传后仍需执行在线资产校验。
 
 诊断日志写入 `%LOCALAPPDATA%\超级中键\logs`，不写在 EXE 同级目录。
