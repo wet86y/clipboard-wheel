@@ -2,6 +2,7 @@
 
 #include "platform/windows/CrashHandler.h"
 #include "platform/windows/DiagnosticLog.h"
+#include "platform/windows/ElevationService.h"
 
 #include <ole2.h>
 #include <oaidl.h>
@@ -196,19 +197,31 @@ struct StartedProcess {
     DWORD pid = 0;
     std::wstring kind;
     bool succeeded = false;
+    DWORD error = ERROR_SUCCESS; // 在启动接口返回失败时立即保存，避免后续调用覆盖。
+    bool independent = false; // 提权目标只负责启动，不登记到窗口控制会话。
 };
 
-StartedProcess create_process(const std::wstring& executable, const std::wstring& arguments,
-    const std::wstring& working_directory, std::wstring kind) {
-    std::wstring command = quote(executable);
-    if (!arguments.empty()) command = append_argument(std::move(command), arguments);
+ExtendedProcessLaunchResult launch_application_process(const ExtendedProcessLaunchRequest& request) {
+    if (request.run_as_administrator) {
+        SHELLEXECUTEINFOW info{sizeof(info)};
+        info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+        info.lpVerb = L"runas";
+        info.lpFile = request.executable.c_str();
+        info.lpParameters = request.arguments.empty() ? nullptr : request.arguments.c_str();
+        info.lpDirectory = request.working_directory.empty() ? nullptr : request.working_directory.c_str();
+        info.nShow = SW_SHOWNORMAL;
+        if (!ShellExecuteExW(&info)) return {nullptr, 0, false, GetLastError()};
+        return {info.hProcess, info.hProcess ? GetProcessId(info.hProcess) : 0, true};
+    }
+    std::wstring command = quote(request.executable);
+    if (!request.arguments.empty()) command = append_argument(std::move(command), request.arguments);
     STARTUPINFOW startup{sizeof(startup)};
     PROCESS_INFORMATION process{};
-    const BOOL started = CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE, 0,
-        nullptr, working_directory.empty() ? nullptr : working_directory.c_str(), &startup, &process);
-    if (!started) return {};
+    const BOOL started = CreateProcessW(request.executable.c_str(), command.data(), nullptr, nullptr, FALSE, 0,
+        nullptr, request.working_directory.empty() ? nullptr : request.working_directory.c_str(), &startup, &process);
+    if (!started) return {nullptr, 0, false, GetLastError()};
     CloseHandle(process.hThread);
-    return {process.hProcess, process.dwProcessId, std::move(kind), true};
+    return {process.hProcess, process.dwProcessId, true};
 }
 
 StartedProcess shell_open(const std::wstring& target, const std::wstring& arguments = {},
@@ -220,7 +233,7 @@ StartedProcess shell_open(const std::wstring& target, const std::wstring& argume
     info.lpParameters = arguments.empty() ? nullptr : arguments.c_str();
     info.lpDirectory = working_directory.empty() ? nullptr : working_directory.c_str();
     info.nShow = SW_SHOWNORMAL;
-    if (!ShellExecuteExW(&info)) return {};
+    if (!ShellExecuteExW(&info)) return {nullptr, 0, std::move(kind), false, GetLastError()};
     return {info.hProcess, info.hProcess ? GetProcessId(info.hProcess) : 0, std::move(kind), true};
 }
 
@@ -555,7 +568,11 @@ std::optional<ShortcutLaunchInfo> resolve_shortcut(const std::wstring& shortcut_
         return std::nullopt;
     (void)link->GetArguments(arguments.data(), static_cast<int>(arguments.size()));
     (void)link->GetWorkingDirectory(working.data(), static_cast<int>(working.size()));
-    return ShortcutLaunchInfo{target.data(), arguments.data(), working.data()};
+    ComPtr<IShellLinkDataList> data_list;
+    DWORD flags = 0;
+    const bool run_as_administrator = SUCCEEDED(link.As(&data_list))
+        && SUCCEEDED(data_list->GetFlags(&flags)) && (flags & SLDF_RUNAS_USER) != 0;
+    return ShortcutLaunchInfo{target.data(), arguments.data(), working.data(), run_as_administrator};
 }
 
 std::wstring build_browser_launch_arguments(
@@ -574,9 +591,11 @@ std::wstring build_browser_launch_arguments(
 }
 
 struct ExtendedActionExecutor::Implementation {
-    explicit Implementation(const std::atomic_bool& stop_requested) : stop_requested(stop_requested) {}
+    Implementation(const std::atomic_bool& stop_requested, const ExtendedProcessLauncher& process_launcher)
+        : stop_requested(stop_requested), process_launcher(process_launcher) {}
 
     const std::atomic_bool& stop_requested;
+    const ExtendedProcessLauncher& process_launcher; // 注入的进程启动器；未设置时使用真实系统接口。
     InputGeneration input_generation = 0; // 当前动作对应的输入代次。
     [[nodiscard]] bool action_allowed() const noexcept {
         return !stop_requested.load(std::memory_order_relaxed) && keyboard_input().accepts(input_generation);
@@ -724,20 +743,51 @@ struct ExtendedActionExecutor::Implementation {
         return associated_executable(info->target_path).value_or(L"");
     }
 
-    static StartedProcess start_target(const std::wstring& shortcut,
+    StartedProcess start_executable(const std::wstring& executable, const std::wstring& arguments,
+        const std::wstring& working_directory, std::wstring kind, bool run_as_administrator = false) {
+        ExtendedProcessLaunchRequest request{executable, arguments, working_directory, run_as_administrator};
+        for (;;) {
+            auto permit = keyboard_input().try_dispatch(input_generation);
+            if (!permit || !action_allowed())
+                return {nullptr, 0, std::move(kind), false, ERROR_CANCELLED, request.run_as_administrator};
+            const auto result = process_launcher ? process_launcher(request) : launch_application_process(request);
+            permit = {};
+            if (!result.succeeded && !request.run_as_administrator && result.error == ERROR_ELEVATION_REQUIRED) {
+                // 只对明确的提权错误回退一次；回退前重新核对急停和输入代次。
+                request.run_as_administrator = true;
+                continue;
+            }
+            return {result.handle, result.pid, std::move(kind), result.succeeded,
+                result.error, request.run_as_administrator};
+        }
+    }
+
+    StartedProcess start_shell(const std::wstring& target, const std::wstring& arguments,
+        const std::wstring& working_directory, std::wstring kind, bool independent = false) {
+        auto permit = keyboard_input().try_dispatch(input_generation);
+        if (!permit || !action_allowed()) return {nullptr, 0, std::move(kind), false, ERROR_CANCELLED, independent};
+        auto result = shell_open(target, arguments, working_directory, std::move(kind));
+        result.independent = independent;
+        return result;
+    }
+
+    StartedProcess start_target(const std::wstring& shortcut,
         const std::optional<ShortcutLaunchInfo>& info, const std::wstring& executable,
         const std::wstring& browser_url) {
         std::error_code error;
         if (!info || !std::filesystem::exists(info->target_path, error))
-            return shell_open(shortcut, {}, {}, L"shortcut");
+            return start_shell(shortcut, {}, {}, L"shortcut");
+        const bool independent = info->run_as_administrator && !is_administrator();
         if (!is_executable(info->target_path)) {
+            // 非程序快捷方式交给系统解释原始提权标记，保留文件关联及快捷方式语义。
+            if (independent) return start_shell(shortcut, {}, {}, L"shortcut_admin", true);
             const auto profile = profile_for(executable);
             if (profile.document_prefix && !executable.empty()) {
                 auto arguments = append_argument(profile.document_prefix, quote(info->target_path));
-                return create_process(executable, arguments,
+                return start_executable(executable, arguments,
                     std::filesystem::path(executable).parent_path().wstring(), L"isolated_document");
             }
-            return shell_open(info->target_path, {}, info->working_directory, L"document_association");
+            return start_shell(info->target_path, {}, info->working_directory, L"document_association");
         }
 
         bool browser_url_applied = false;
@@ -747,8 +797,8 @@ struct ExtendedActionExecutor::Implementation {
             arguments = append_argument(profile.program_arguments, arguments);
         auto working = info->working_directory.empty()
             ? std::filesystem::path(info->target_path).parent_path().wstring() : info->working_directory;
-        return create_process(info->target_path, arguments, working,
-            browser_url_applied ? L"browser_url" : L"executable");
+        return start_executable(info->target_path, arguments, working,
+            browser_url_applied ? L"browser_url" : L"executable", independent);
     }
 
     void track(const std::wstring& key, StartedProcess started, const std::wstring& executable,
@@ -835,14 +885,20 @@ struct ExtendedActionExecutor::Implementation {
         const auto before = executable.empty() ? std::set<HWND>{} : visible_windows(executable);
         const auto document = info && !is_executable(info->target_path) ? info->target_path : L"";
         if (!action_allowed()) { clear_launch_attempt(key); return; }
-        auto permit = keyboard_input().try_dispatch(input_generation);
-        if (!permit) { clear_launch_attempt(key); return; }
         auto started = start_target(action.shortcut_path, info, executable, action.browser_launch_url);
-        permit = {};
+        if (started.independent) {
+            // 授权可能等待较久，从请求结束时重新计冷却；成功或取消均不创建窗口会话。
+            launch_attempts[key] = Clock::now();
+            if (started.handle) CloseHandle(started.handle);
+            SMK_DIAGNOSTIC_EVENT("extended.launch_independent", std::format(
+                L"slot={} kind={} success={} cancelled={} pid={} error={}", action.slot_index, started.kind,
+                started.succeeded, started.error == ERROR_CANCELLED, started.pid, started.error));
+            return;
+        }
         if (!started.succeeded) {
             clear_launch_attempt(key);
             SMK_DIAGNOSTIC_EVENT("extended.launch_failed", std::format(
-                L"slot={} error={}", action.slot_index, GetLastError()));
+                L"slot={} error={}", action.slot_index, started.error));
             return;
         }
         track(key, std::move(started), executable, before, document);
@@ -862,7 +918,8 @@ struct ExtendedActionExecutor::Implementation {
     }
 };
 
-ExtendedActionExecutor::ExtendedActionExecutor() = default;
+ExtendedActionExecutor::ExtendedActionExecutor(ExtendedProcessLauncher process_launcher)
+    : process_launcher_(std::move(process_launcher)) {}
 ExtendedActionExecutor::~ExtendedActionExecutor() {
     if (worker_.joinable()) (void)shutdown(INFINITE);
     if (stopped_event_) CloseHandle(stopped_event_);
@@ -921,7 +978,7 @@ void ExtendedActionExecutor::worker_main() {
     const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     SMK_DIAGNOSTIC_EVENT("extended.worker", std::format(
         L"state=started apartment=STA com_hresult=0x{:08X}", static_cast<unsigned>(initialized)));
-    implementation_ = std::make_unique<Implementation>(stop_requested_);
+    implementation_ = std::make_unique<Implementation>(stop_requested_, process_launcher_);
     for (;;) {
         QueuedAction pending;
         {

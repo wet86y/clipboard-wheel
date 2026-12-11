@@ -154,6 +154,12 @@ if(BUILD_TESTING)
     target_link_libraries(super_middle_key_native_windows_tests PRIVATE super_middle_key_diagnostics super_middle_key_windows ole32 user32)
     add_test(NAME native_windows_clipboard COMMAND super_middle_key_native_windows_tests)
 
+    add_executable(super_middle_key_native_launch_tests tests/ExtendedActionLaunchTests.cpp)
+    target_compile_definitions(super_middle_key_native_launch_tests PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_compile_options(super_middle_key_native_launch_tests PRIVATE /W4 /permissive- /utf-8 /EHsc)
+    target_link_libraries(super_middle_key_native_launch_tests PRIVATE super_middle_key_diagnostics super_middle_key_windows ole32 user32)
+    add_test(NAME native_extended_action_launch COMMAND super_middle_key_native_launch_tests)
+
     add_executable(super_middle_key_native_clipboard_payload_tests tests/NativeClipboardPayloadTests.cpp)
     target_compile_definitions(super_middle_key_native_clipboard_payload_tests PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
     target_compile_options(super_middle_key_native_clipboard_payload_tests PRIVATE /W4 /permissive- /utf-8 /EHsc)

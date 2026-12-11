@@ -21,10 +21,27 @@
 namespace smk::windows {
 
 struct ShortcutLaunchInfo {
-    std::wstring target_path;
-    std::wstring arguments;
-    std::wstring working_directory;
+    std::wstring target_path; // 快捷方式指向的目标路径。
+    std::wstring arguments; // 原快捷方式中的启动参数。
+    std::wstring working_directory; // 原快捷方式中的工作目录。
+    bool run_as_administrator = false; // 快捷方式要求以管理员身份运行。
 };
+
+struct ExtendedProcessLaunchRequest { // 应用进程启动请求；可注入启动器进行权限场景回归。
+    std::wstring executable; // 应用程序路径。
+    std::wstring arguments; // 已按应用兼容规则组装的启动参数。
+    std::wstring working_directory; // 启动时使用的工作目录。
+    bool run_as_administrator = false; // 通过系统 runas（以管理员身份运行）请求授权。
+};
+
+struct ExtendedProcessLaunchResult { // 启动结果；成功返回的进程句柄由执行器负责关闭。
+    HANDLE handle = nullptr; // 可选的目标进程句柄。
+    DWORD pid = 0; // 目标进程标识。
+    bool succeeded = false; // 启动请求是否成功。
+    DWORD error = ERROR_SUCCESS; // 启动失败时立即保存的 Windows 错误码。
+};
+
+using ExtendedProcessLauncher = std::function<ExtendedProcessLaunchResult(const ExtendedProcessLaunchRequest&)>; // 应用进程启动器。
 
 [[nodiscard]] std::optional<std::wstring> normalize_browser_launch_url(std::wstring_view value);
 [[nodiscard]] std::optional<ShortcutLaunchInfo> resolve_shortcut(const std::wstring& shortcut_path);
@@ -45,7 +62,7 @@ using ExtendedKeyEventSender = std::function<bool(WORD key, bool key_up)>;
 
 class ExtendedActionExecutor final {
 public:
-    ExtendedActionExecutor();
+    explicit ExtendedActionExecutor(ExtendedProcessLauncher process_launcher = {});
     ~ExtendedActionExecutor();
     ExtendedActionExecutor(const ExtendedActionExecutor&) = delete;
     ExtendedActionExecutor& operator=(const ExtendedActionExecutor&) = delete;
@@ -60,6 +77,7 @@ private:
     struct Implementation;
     void worker_main();
 
+    ExtendedProcessLauncher process_launcher_; // 默认使用系统接口；测试可替换为无授权弹窗的启动器。
     std::mutex mutex_;
     std::condition_variable wake_;
     struct QueuedAction {
