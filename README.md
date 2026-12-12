@@ -1,8 +1,20 @@
-# 超级中键
+<p align="center">
+  <img src="assets/app-logo.png" width="88" height="88" alt="超级中键标志">
+</p>
 
-## 为 Windows 原生重构的剪贴板轮盘
+<h1 align="center">超级中键</h1>
 
-![超级中键轮盘](assets/wheel-overview.png)
+<p align="center"><strong>按住中键，划选历史，松手粘贴</strong></p>
+
+<p align="center">
+  <a href="https://github.com/wet86y/clipboard-wheel/releases/latest"><img alt="最新版本" src="https://img.shields.io/github/v/release/wet86y/clipboard-wheel?label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&amp;color=50c878"></a>
+  <a href="LICENSE"><img alt="开源许可 Apache 2.0" src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF-Apache%202.0-blue"></a>
+  <img alt="平台 Windows 10 / 11 64 位" src="https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-Windows%2010%20%2F%2011%20x64-0078d4">
+  <img alt="单文件免安装" src="https://img.shields.io/badge/%E8%BF%90%E8%A1%8C-%E5%8D%95%E6%96%87%E4%BB%B6%E5%85%8D%E5%AE%89%E8%A3%85-orange">
+  <img alt="轮盘 6 或 8 个扇区" src="https://img.shields.io/badge/%E8%BD%AE%E7%9B%98-6%20%2F%208%20%E6%89%87%E5%8C%BA-8b5cf6">
+</p>
+
+## 关于项目
 
 你是否厌倦了在多个窗口之间反复复制、粘贴和寻找历史内容？
 
@@ -12,118 +24,110 @@
 
 运行环境：Windows 10 1809 及以上或 Windows 11 x64，以及一个坚固的鼠标中键。
 
-## 开源许可
+[**下载最新稳定版**](https://github.com/wet86y/clipboard-wheel/releases/latest) · [使用说明](docs/用户使用说明.md) · [设置速查](assets/超级中键-正式版/超级中键-P2-章节与速查.txt)
 
-主项目采用 [Apache License 2.0](LICENSE)。共享更新组件
-`shared/DesktopUpdateKit` 作为 Git submodule 接入并采用 MIT License；完整归属说明见
-[NOTICE](NOTICE) 和 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
+单文件免安装，双击即可运行。
+
+## 基础轮盘与突破动作演示
+
+<p align="center">
+  <a href="https://www.bilibili.com/video/BV1d5yczoECj/?p=1"><img src="assets/video-p1.jpg" alt="功能演示" width="760"></a>
+</p>
+
+<p align="center">
+  <a href="https://www.bilibili.com/video/BV1d5yczoECj/?p=1"><strong>功能演示</strong></a>
+</p>
 
 ## 功能
 
-| 功能 | 说明 |
-|------|------|
-| 中键轮盘 | 按住中键显示圆形/矩形轮盘，鼠标方向选择，松开粘贴；无历史时也可唤起空轮盘；轮盘激活期间拦截滚轮误触，避免 PPT 等应用翻页 |
-| 突破轮盘 | 圆形模式下突破外缘可唤出外圈动作槽，支持快捷键、`.lnk` 快捷方式，以及直接拖入程序、文件和文件夹；未配置槽位不参与选中并回落到内圈选择 |
-| 剪贴板历史 | 启动后台读取 Win+V 历史补底，运行期自己监听并置顶，维护最近 8 条 |
-| 多格式 | 文本 / HTML / RTF / CSV / TSV，Excel/WPS 表格区域粘贴保留格式；可选清洗表格的纯文本载荷 |
-| 表格文本清洗 | 可选删除表格纯文本中的横向空白、引号和首尾空行；下方的“换行清洗”子选项可将多行内容拼接成一段 |
-| 图片支持 | 可选捕获剪贴板图片，轮盘使用缩略图预览，粘贴保留原图（设置中开启） |
-| 快捷复制 | 最后一个扇区固定为 Ctrl+C 复制按钮 |
-| 临时锁定 | 轮盘选中历史扇区后右键切换锁定，当前运行期内不被新剪贴板顶走 |
-| 托盘 | 左键切换捕获开关，右键菜单（设置/清空/退出），双色图标；设置窗口保持单例 |
-| 绿色免装 | 单 exe 运行，设置写入 `%AppData%\超级中键\settings.json` |
-| 单实例 | 启动时自动检测并阻止重复运行 |
-
-基础轮盘与突破动作演示：
-
-![基础轮盘演示](assets/basic-wheel.gif)
-
-![突破轮盘与快捷动作演示](assets/extended-wheel.gif)
-
-## 下载
-
-普通用户可从 [GitHub Releases](https://github.com/wet86y/clipboard-wheel/releases/latest)
-下载最新稳定版。程序为绿色免安装单 EXE；当前尚未使用 Windows 代码签名证书，请仅从
-本仓库 Release 获取，并保留随发布资产提供的许可证与第三方声明。
-
-## 当前架构
-
-主程序按 `app → ui/platform/updater → core` 的方向组织：
-
-| 模块 | 职责 |
-|------|------|
-| `native/app` | 进程入口、AppHost 总编排、启动与退出顺序 |
-| `native/ui` | 轮盘和设置窗口、Direct2D/DirectWrite/WIC 渲染、DPI 与设备重建 |
-| `native/platform/windows` | 剪贴板/OLE、输入钩子、窗口与权限边界、设置持久化 |
-| `native/core` | 历史、布局、选择和其他可独立测试的业务逻辑 |
-| `native/updater` | 主程序与更新组件之间的宿主适配 |
-| `shared/DesktopUpdateKit` | 独立维护的原生下载、校验、替换与回滚组件 |
-
-共享更新组件以静态库接入主程序，更新 Stub 作为资源嵌入正式 EXE；发布目录仍只需要一个 `超级中键.exe`。
-
-## 构建
-
-超级中键 2.0 使用 C++20、Win32、Direct2D、DirectWrite、WIC、OLE 与 C++/WinRT，当前正式资产面向
-Windows 10 1809 及以上和 Windows 11 x64，不依赖第三方运行时。源码位于 `native`，共享更新组件
-位于 `shared\DesktopUpdateKit`。首次克隆必须初始化子模块：
-
-```powershell
-git clone --recurse-submodules https://github.com/wet86y/clipboard-wheel.git
-```
-
-已有工作区可执行 `git submodule update --init --recursive`。构建脚本通过 Visual Studio
-Installer 自动定位 MSVC、CMake 和 Windows SDK，普通 PowerShell 不需要预先加载开发者环境。
-
-| 类型 | 命令 | 产物位置 | 用途 |
-|------|------|----------|------|
-| 诊断运行版 | `.\scripts\run-dev.ps1` | `build\bin\RelWithDebInfo\超级中键.exe` 与 PDB | 保持优化和真实动画时序，启用结构化诊断日志 |
-| 正式打包版 | `.\scripts\build-release.ps1` | `artifacts\超级中键-win-x64\超级中键.exe` | 单 EXE、无第三方运行时，分发用 |
-
-`build\native` 只保存 CMake/MSVC 中间文件和测试程序，`build\bin` 只保存便于人工运行的
-应用产物，`artifacts\超级中键-win-x64` 只允许存在正式 `超级中键.exe`。不得创建第二套
-调试发布目录，也不得手工修改生成物。
-
-## 项目文档
-
-- `docs/ACCEPTANCE_TESTS.md`：完整人工验收清单。
-- `docs/BUILD_OUTPUT_CONTRACT.md`：中间文件、诊断产物与正式包的唯一目录约束。
-- `docs/EXTENDED_WHEEL_DESIGN.md`：突破轮盘布局和动作语义。
-- `docs/LAUNCH_COMPATIBILITY.md`：浏览器、文档和 WPS 动作兼容规则。
-- `docs/RELEASE_CHECKLIST.md`：原生版本发布门禁。
-- `docs/SHARED_UPDATE_ARCHITECTURE.md`：原生程序如何接入 DesktopUpdateKit。
-- `docs/UPDATE_DESIGN.md`：下载、替换、健康确认与回滚设计。
-- `docs/用户使用说明.md`：普通用户使用说明。
-
-## 托盘操作
-
-- **左键单击**：切换中键捕获 开/关。图标即时变化（蓝色圆 = 开启，灰色圆 = 关闭）
-- **右键单击**：弹出菜单（启用/禁用轮盘、设置、清空历史、退出）
-- **设置入口**：只通过右键菜单的“设置”打开；重复点击只会激活已有设置窗口，不会创建多个。
+| 功能 | 使用方法与效果 |
+|---|---|
+| 中键轮盘 | 按住滚轮，指向要粘贴的内容，松手粘贴。移回中心再松手即可取消。没有历史记录时也能呼出轮盘。轮盘打开时会拦截滚轮误触，避免演示文稿意外翻页。 |
+| 快捷复制 | 选中文字，划向绿色「复制」扇区，松手复制。可以连续复制多项，再按需要的顺序粘贴。 |
+| 剪贴板历史 | 保留最近 8 条记录，启动时尝试从系统剪贴板历史导入。右键锁定常用记录，再次右键解锁。 |
+| 表格与富文本 | 支持纯文本、网页富文本、带格式文本和分隔符表格。在支持相应格式的表格区域粘贴，可保留单元格结构和格式。 |
+| 清洗粘贴 | 表格粘贴到纯文本框时，可去掉列间空白。再开启「换行清洗」，就能把多行拼成一段。 |
+| 图片粘贴 | 开启「捕获图片」后，从缩略图选取原图粘贴。来源和目标软件都支持时，表格里的多张图片还能分别移动。 |
+| 设置轮盘 | 按住中键，在轮盘中心点右键，即可切换复制、图片和清洗选项，或清空历史。 |
+| 突破轮盘 | 向外划出内圈，触发快捷键或打开应用、文件、文件夹和网页。上、下、左、右各有 3 个位置。 |
 
 ## 设置要点
 
-| 设置 | 说明 |
-|------|------|
-| 快捷复制 | 最后一个扇区固定为复制按钮（深绿色），选中即 Ctrl+C |
-| 扇区锁定 | 轮盘打开时选中历史扇区并右键，蓝灰色表示锁定；再次右键解除。Quick Copy 扇区不可锁定；切换形状/扇区数后会按当前可见历史槽位归一化 |
-| 图片捕获 | 默认关闭；打开后实时捕获剪贴板图片，轮盘中显示缩略图 |
-| 表格文本清洗 | 默认关闭；删除表格纯文本首尾及正文中的横向空白、中英文引号与首尾空行，默认保留正文内部换行 |
-| 换行清洗 | 表格文本清洗的子选项，默认关闭；开启后删除正文内部换行并拼接成一段，关闭父选项时同步关闭并禁用 |
-| 形状/扇区 | 圆形 4/6/8（切换默认 6），矩形 4/8（切换默认 8） |
-| 轮盘大小/死区/透明度 | 在基础设置页直接调整，保存后即时写入 settings.json（配置文件） |
+<p align="center">
+  <a href="https://www.bilibili.com/video/BV1d5yczoECj/?p=2"><img src="assets/video-p2.jpg" alt="设置教程" width="760"></a>
+</p>
 
-基础设置使用三个卡片分组，轮盘设置与关于页面通过顶部标签切换。各页面可滚动，底部“保存 / 关闭”按钮固定显示；清洗增强的子选项使用缩进和较小开关表达从属关系。
+<p align="center">
+  <a href="https://www.bilibili.com/video/BV1d5yczoECj/?p=2"><strong>设置教程</strong></a>
+</p>
 
-粘贴模式固定为 Smart：单格文本走纯文本，表格 HTML 走格式化；含 `<table>` 的合并单元格自动识别。文本/富文本剪贴板捕获固定为全格式，图片捕获由设置开关单独控制，历史固定 8 条；中键轮盘是否启用由托盘图标/菜单控制。Ctrl/Shift 修饰键不再改变粘贴模式。
+| 设置 | 要点 |
+|---|---|
+| 轮盘外观 | 圆形轮盘默认 6 个扇区，可改为 8 个。调大轮盘可增加预览空间，调大中心死区可减少误选，降低透明度可看见下方文字。 |
+| 快捷复制 | 默认开启，占用最后一格。关闭后，这一格也能显示历史。只有历史扇区可以锁定。 |
+| 捕获图片 | 默认关闭。开启并保存后再截图或复制图片。 |
+| 表格文本清洗 | 默认关闭。去掉表格纯文本中的横向空白、中英文引号和首尾空行，保留正文换行。需要保留空格或引号时请关闭。 |
+| 换行清洗 | 默认关闭。开启后进一步合并正文各行。在设置轮盘中打开它会同时开启「表格文本清洗」，关闭后者则两项都关闭。原始历史记录保持不变。 |
+| 突破轮盘 | 打开总开关，点击预览中的外圈位置，选择「快捷键」或「应用」。经常误入外圈时，可以调大「边界缓冲区」。 |
+| 启动与权限 | 可按需开启「开机自启动」。需要向管理员窗口粘贴或发送按键时，开启「管理员模式运行」并按提示重启。 |
+| 检查更新 | 在「关于」页检查更新，发现新版本后下载，校验完成后点「立即安装」。 |
 
-## 诊断
+## 托盘操作
 
-运行 `.\scripts\run-dev.ps1` 会构建并启动 `RelWithDebInfo`。诊断日志位于：
+| 操作 | 效果 |
+|---|---|
+| 左键单击图标 | 蓝色表示启用，灰色表示暂停。暂停时仍会记录剪贴板，再点一次恢复。 |
+| 右键单击图标 | 切换轮盘状态、打开设置、清空历史或退出。重复打开设置会激活已有窗口。 |
+| 快速暂停 | 半秒内连按两次 `Esc`（取消键），或连按两次同一侧的 `Win`（系统键），即可取消当前操作并暂停轮盘。 |
 
-```text
-%LOCALAPPDATA%\超级中键\logs\native-diagnostic-*.log
+清空历史会一并清除锁定项，系统剪贴板历史不受影响。退出程序后，本次轮盘历史与临时锁定会释放。程序只运行一个实例，设置保存在 `%AppData%\超级中键\settings.json`（用户配置文件）。
+
+## 开源许可
+
+主项目采用 [Apache 2.0 开源许可证](LICENSE)。共享更新组件 [DesktopUpdateKit（桌面更新工具包）](shared/DesktopUpdateKit) 以子模块接入，采用 MIT 开源许可证。详见[版权声明](NOTICE)和[第三方许可说明](THIRD-PARTY-NOTICES.md)。
+
+## 项目文档
+
+| 主题 | 文档 |
+|---|---|
+| 使用与排查 | [用户使用说明](docs/用户使用说明.md) · [图片兼容性](docs/CLIPBOARD_IMAGE_COMPATIBILITY.md) · [输入恢复](docs/INPUT_RECOVERY.md) · [诊断与排查](docs/DIAGNOSTIC_BUILD.md) |
+| 轮盘与应用 | [设置轮盘](docs/QUICK_SETTINGS_WHEEL_DESIGN.md) · [突破轮盘](docs/EXTENDED_WHEEL_DESIGN.md) · [应用启动兼容性](docs/LAUNCH_COMPATIBILITY.md) |
+| 构建与发布 | [构建产物约定](docs/BUILD_OUTPUT_CONTRACT.md) · [人工验收清单](docs/ACCEPTANCE_TESTS.md) · [发布检查清单](docs/RELEASE_CHECKLIST.md) |
+| 更新机制 | [共享更新组件架构](docs/SHARED_UPDATE_ARCHITECTURE.md) · [下载、校验与回滚](docs/UPDATE_DESIGN.md) |
+
+## 构建与诊断
+
+主程序使用 C++20 编写，源码位于 `native`（原生程序目录）。首次克隆时一并初始化共享更新子模块。
+
+```powershell
+git clone --recurse-submodules https://github.com/wet86y/clipboard-wheel.git
+cd clipboard-wheel
 ```
 
-日志为 UTF-8 JSON Lines，不记录剪贴板正文、图片内容、完整路径、URL、窗口标题或用户输入。
-提交前运行 `.\scripts\run-self-check.ps1`，它会构建 Release 与 RelWithDebInfo、执行全部 CTest、
-检查 PDB 和资源，并重新生成唯一正式包。
+已有工作区可执行 `git submodule update --init --recursive`（初始化并同步子模块）。在项目根目录打开 PowerShell（命令行终端），构建脚本会通过 Visual Studio（开发环境）的安装程序定位 MSVC（微软编译器）、CMake（构建工具）和 Windows SDK（系统开发包）。
+
+| 用途 | 命令 | 产物与检查 |
+|---|---|---|
+| 诊断运行 | `.\scripts\run-dev.ps1` | 启动带调试符号的优化版，生成 `build\bin\RelWithDebInfo\超级中键.exe` 和对应的调试符号文件。 |
+| 正式打包 | `.\scripts\build-release.ps1` | 生成 `artifacts\超级中键-win-x64\超级中键.exe`，正式目录只保留这一个可执行文件。 |
+| 提交前自检 | `.\scripts\run-self-check.ps1` | 构建正式版和诊断版，运行全部测试，检查调试符号与资源，重新生成正式包。 |
+
+诊断版日志位于 `%LOCALAPPDATA%\超级中键\logs\native-diagnostic-*.log`，采用 UTF-8（通用字符编码），每行一条结构化记录。日志不记录剪贴板正文、图片内容、完整路径、网址、窗口标题或用户输入。正式版不写运行日志。
+
+<details>
+<summary>查看源码结构与构建目录</summary>
+
+主程序使用 Win32（系统接口）、Direct2D（二维绘图）、DirectWrite（文字渲染）、WIC（图像编解码）、OLE（对象链接与嵌入）和 C++/WinRT（系统运行时接口）。正式版不依赖第三方运行时。
+
+| 模块 | 职责 |
+|---|---|
+| `native/app` | 进程入口、应用调度、启动与退出顺序 |
+| `native/ui` | 轮盘和设置窗口、图形与文字渲染、显示缩放与设备重建 |
+| `native/platform/windows` | 剪贴板、输入钩子、窗口与权限边界、设置持久化 |
+| `native/core` | 历史、布局、选择和可独立测试的业务逻辑 |
+| `native/updater` | 主程序与更新组件之间的适配 |
+| `shared/DesktopUpdateKit` | 独立维护的下载、校验、替换与回滚组件 |
+
+共享更新组件以静态库接入主程序，更新引导程序作为资源嵌入正式可执行文件。`build\native` 存放中间文件和测试程序，`build\bin` 存放便于人工运行的应用产物。请通过仓库脚本生成产物，勿手工修改。
+
+</details>
