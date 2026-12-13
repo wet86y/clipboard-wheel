@@ -16,6 +16,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <thread>
@@ -29,7 +30,8 @@ public:
     ~WheelWindow();
     bool create(HINSTANCE instance);
     [[nodiscard]] bool show(POINT center, std::vector<smk::core::WheelSlot> slots,
-        const smk::core::AppSettings& settings);
+        const smk::core::AppSettings& settings,
+        std::optional<smk::core::WheelAppearance> preview = std::nullopt);
     // 原位进入设置轮盘，保留当前窗口中心、尺寸和显示缩放。
     [[nodiscard]] bool show_quick_settings(const smk::core::QuickSettingsDraft& draft);
     // 原位返回普通轮盘并刷新已生效的历史与配置。
@@ -44,6 +46,7 @@ public:
     void update_pointer(POINT screen_point);
     void hide();
     void hide_immediately();
+    void release_unused_cache() noexcept; // 历史超过软预算时清理不可见窗口的资源。
     void set_failure_callback(std::function<void()> callback) {
         failure_callback_ = std::move(callback);
     }
@@ -72,11 +75,15 @@ public:
     [[nodiscard]] double quick_setting_name_width_for_testing(int index) const noexcept;
     [[nodiscard]] std::uint32_t rendered_frame_count_for_testing() const noexcept { return rendered_frames_; }
 
+    [[nodiscard]] double opacity_for_testing() const noexcept { return global_opacity_; } // 当前帧实际不透明度。
+    [[nodiscard]] double first_visible_ms_for_testing() const noexcept { return first_visible_ms_; } // 从显示请求到首个非透明帧。
+    [[nodiscard]] std::size_t layout_hits_for_testing() const noexcept { return layout_hits_; } // 实际复用的主轮盘排版数量。
+    void force_timer_failure_for_testing(bool enabled) noexcept { force_timer_failure_ = enabled; } // 注入两种时钟均不可用。
+    void force_surface_failure_for_testing(bool enabled) noexcept { force_surface_failure_ = enabled; } // 注入连续设备丢失。
+
 private:
-    static constexpr UINT_PTR kAnimationTimer = 1;
-    static constexpr UINT kAnimationWakeMs = 4;
+    static constexpr UINT kIconMessage = WM_APP + 74; // 图标异步结果就绪，重新查询当前槽位。
     static constexpr double kAnimationFrameMs = 1000.0 / 60.0;
-    static constexpr UINT kRenderMessage = WM_APP + 72;
     static constexpr UINT kAnimationTickMessage = WM_APP + 73;
 
     struct CachedTextLine {
@@ -85,6 +92,10 @@ private:
     };
 
     struct SlotVisualCache {
+        // 只记住来源身份，不延长历史载荷的生命周期。
+        std::weak_ptr<const std::wstring> plain_source, display_source; // 文本与备用文字。
+        std::weak_ptr<const std::vector<std::uint8_t>> image_source; // 显式缩略图。
+        bool quick{}, occupied{}, image{}; // 快捷复制、有效槽位和图片类型。
         Microsoft::WRL::ComPtr<ID2D1Geometry> geometry;
         Microsoft::WRL::ComPtr<ID2D1Geometry> image_clip;
         Microsoft::WRL::ComPtr<ID2D1Layer> content_layer;
@@ -135,6 +146,11 @@ private:
     [[nodiscard]] bool render_frame();
     [[nodiscard]] bool render_or_fail();
     void update_animation();
+    void arm_animation_timer(); // 按下一帧或曲线终点单次唤醒。
+    void settle_animation(); // 无法计时则直接进入最终状态。
+    [[nodiscard]] double animation_due_ms() const noexcept; // 含短于帧周期的曲线最后一帧。
+    [[nodiscard]] Microsoft::WRL::ComPtr<ID2D1Bitmap> extended_icon(std::size_t index); // 在界面线程构造位图。
+    void refresh_extended_icon(std::size_t index); // 收到异步通知时仅重建有效图标。
     void ensure_animation_timer();
     void stop_animation_timer();
     [[nodiscard]] bool animation_active() const noexcept;
@@ -178,6 +194,7 @@ private:
     POINT center_screen_{};
     POINT window_origin_{};
     smk::core::WheelCoordinateSpace coordinates_{};
+    std::optional<smk::core::WheelAppearance> session_preview_; // 本次按住中键期间保持几何、命中与透明度一致。
     smk::core::AppSettings settings_{};
     std::vector<smk::core::WheelSlot> slots_;
     bool quick_settings_mode_ = false; // 当前是否显示设置轮盘。
@@ -215,8 +232,19 @@ private:
     double next_animation_frame_ms_ = -1.0;
     double last_animation_frame_ms_ = -1.0;
     std::uint32_t skipped_animation_frames_ = 0;
-    std::atomic_bool animation_timer_running_ = false;
-    bool fallback_window_timer_active_ = false;
+    std::atomic_uint64_t timer_generation_{0}; // 有效时钟代次，零表示已停止。
+    std::atomic_uint64_t animation_tick_pending_{0}; // 尚未消费的刷新代次，零表示无积压。
+    std::uint64_t timer_serial_ = 0; // 单调时钟编号，避免旧消息驱动新轮盘。
+    UINT_PTR fallback_timer_ = 0; // 窗口定时器使用当前代次为标识。
+    bool force_timer_failure_ = false; // 回归测试用，默认关闭。
+    bool force_surface_failure_ = false; // 回归测试用，默认关闭。
+    bool trim_on_hide_ = false; // 可见期间收到回收请求时延后释放。
+    bool brushes_ready_ = false; // 画刷全部就绪才允许绘制。
+    bool rebuilding_surface_ = false; // 限制单帧设备重建次数。
+    UINT font_dpi_ = 0; // 已准备的字体缩放。
+    double cached_radius_ = -1.0, cached_inner_ = -1.0, cached_scale_ = -1.0; // 当前布局缓存参数。
+    std::size_t layout_hits_ = 0; // 累计命中布局缓存次数。
+    double requested_ms_ = 0.0, first_visible_ms_ = -1.0; // 本次唤起时刻和首帧可见耗时。
     bool high_resolution_timer_active_ = false;
     bool waitable_timer_high_resolution_ = false;
     HANDLE animation_waitable_timer_ = nullptr;

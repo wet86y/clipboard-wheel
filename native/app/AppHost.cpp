@@ -1,4 +1,5 @@
 #include "app/AppHost.h"
+#include "platform/windows/ShortcutIconResolver.h"
 #include "Version.h"
 
 #include "platform/windows/AutoStart.h"
@@ -74,6 +75,11 @@ int AppHost::run(HINSTANCE instance, const std::vector<std::wstring>& arguments)
     MSG message{};
     BOOL get_message = FALSE;
     while ((get_message = GetMessageW(&message, nullptr, 0, 0)) > 0) {
+#if defined(SMK_DIAGNOSTICS)
+        // 只统计实际排队的消息。绘制和计时消息可能由系统按需生成。
+        if (message.time && message.message != WM_PAINT && message.message != WM_TIMER)
+            smk::windows::diagnostic_message_delay(GetTickCount() - message.time);
+#endif
         synchronize_input_pause();
         TranslateMessage(&message);
         DispatchMessageW(&message);
@@ -156,7 +162,13 @@ bool AppHost::initialize(HINSTANCE instance, const std::vector<std::wstring>& ar
         return false;
     }
 
-    clipboard_ = std::make_unique<smk::windows::ClipboardService>(history_, [] {}, settings_.clipboard.capture_images);
+    // 原始历史完整保留，超过软预算只清理可重建缓存。
+    const auto reclaim = [this] {
+        if (!history_.over_soft_budget()) return;
+        wheel_.release_unused_cache();
+        smk::windows::clear_shortcut_icon_cache();
+    };
+    clipboard_ = std::make_unique<smk::windows::ClipboardService>(history_, reclaim, settings_.clipboard.capture_images);
     clipboard_->set_clean_spreadsheet_plain_text(settings_.clipboard.clean_spreadsheet_plain_text,
         settings_.clipboard.clean_spreadsheet_line_breaks);
     if (!clipboard_->start(instance)) {
@@ -166,7 +178,7 @@ bool AppHost::initialize(HINSTANCE instance, const std::vector<std::wstring>& ar
     SMK_STARTUP_TRACE(L"clipboard listener started");
     clipboard_->capture_current();
     SMK_STARTUP_TRACE(L"initial clipboard captured");
-    windows_history_ = std::make_unique<smk::windows::WindowsClipboardHistory>(history_, [] {});
+    windows_history_ = std::make_unique<smk::windows::WindowsClipboardHistory>(history_, reclaim);
     (void)windows_history_->start(instance, static_cast<std::size_t>(settings_.clipboard.max_history_items),
         settings_.clipboard.capture_images);
     SMK_STARTUP_TRACE(L"WinRT history scheduled");
@@ -189,7 +201,7 @@ bool AppHost::initialize(HINSTANCE instance, const std::vector<std::wstring>& ar
     smk::windows::TrayIcon::Callbacks tray_callbacks;
     tray_callbacks.toggle = [this] { toggle_enabled(); };
     tray_callbacks.settings = [this] { show_settings(); };
-    tray_callbacks.clear_history = [this] { history_.clear(); };
+    tray_callbacks.clear_history = [this] { history_.clear(); wheel_.release_unused_cache(); };
     tray_callbacks.exit = [] { PostQuitMessage(0); };
     if (!tray_.create(instance, std::move(tray_callbacks))) {
         SMK_STARTUP_TRACE(L"tray create failed");
@@ -255,7 +267,9 @@ void AppHost::shutdown() {
         if (stopped) windows_history_.reset();
         else (void)windows_history_.release();
     }
+    if (clipboard_) clipboard_->stop(remaining_shutdown_ms());
     clipboard_.reset();
+    (void)smk::windows::shutdown_shortcut_icons(remaining_shutdown_ms());
     tray_.destroy();
     SMK_STARTUP_TRACE(L"shutdown complete");
 }
@@ -350,6 +364,7 @@ LRESULT AppHost::handle_input_message(UINT message, WPARAM wparam, LPARAM lparam
     }
     if (message == WM_TIMER && wparam == kInputHeartbeatTimer) {
         if (mouse_hook_) mouse_hook_->heartbeat();
+        SMK_DIAGNOSTIC_PROCESS_SAMPLE();
         return 0;
     }
     if (message == WM_WTSSESSION_CHANGE) {
@@ -418,7 +433,7 @@ bool AppHost::show_wheel(POINT point) {
     const auto capacity = static_cast<std::size_t>(settings_.wheel.sector_count - (settings_.wheel.quick_copy ? 1 : 0));
     const auto entries = history_.snapshot_for_wheel(capacity);
     return wheel_.show(point, smk::core::build_wheel_slots(entries, settings_.wheel.sector_count,
-        settings_.wheel.quick_copy), settings_);
+        settings_.wheel.quick_copy), settings_, settings_window_.wheel_preview());
 }
 
 void AppHost::update_wheel(POINT point) { wheel_.update_pointer(point); }
@@ -522,7 +537,7 @@ bool AppHost::commit_quick_settings() {
             settings_.clipboard.clean_spreadsheet_line_breaks);
         settings_window_.synchronize_quick_settings(previous, settings_);
     }
-    if (draft.clear_history_pending()) history_.clear();
+    if (draft.clear_history_pending()) { history_.clear(); wheel_.release_unused_cache(); }
     quick_settings_draft_.reset();
     return true;
 }

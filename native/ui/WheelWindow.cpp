@@ -28,6 +28,16 @@ constexpr double kExtendedMarqueePixelsPerSecond = 28.0;
 constexpr float kCircleCornerRadius = 10.0f;
 constexpr float kImageClipInset = 10.0f;
 
+// 比较共享存储身份而非文本内容。过期弱引用与空引用也要区分，防止残留上次的预览。
+template<class T>
+bool same_source(const std::weak_ptr<const T>& old_source, const std::shared_ptr<const T>& incoming) noexcept {
+    return !old_source.owner_before(incoming) && !incoming.owner_before(old_source);
+}
+
+struct IconCloser { // 异步服务交给界面线程的独立图标由本地释放。
+    void operator()(HICON icon) const noexcept { DestroyIcon(icon); }
+};
+
 D2D1_POINT_2F d2d_point(const smk::core::VisualPoint& point) {
     return D2D1::Point2F(static_cast<float>(point.x), static_cast<float>(point.y));
 }
@@ -119,6 +129,7 @@ std::optional<D2D1_RECT_F> find_content_rectangle(ID2D1Geometry* geometry, D2D1_
 }
 
 WheelWindow::~WheelWindow() {
+    smk::windows::cancel_shortcut_icon_requests(window_);
     stop_animation_timer();
     if (animation_shutdown_event_) SetEvent(animation_shutdown_event_);
     if (animation_timer_thread_.joinable()) animation_timer_thread_.join();
@@ -161,25 +172,53 @@ bool WheelWindow::create(HINSTANCE instance) {
     if (!animation_waitable_timer_)
         animation_waitable_timer_ = CreateWaitableTimerW(nullptr, FALSE, nullptr);
     if (animation_shutdown_event_ && animation_waitable_timer_) {
-        animation_timer_thread_ = std::thread([this] {
-            const HANDLE handles[]{animation_shutdown_event_, animation_waitable_timer_};
-            for (;;) {
-                const DWORD result = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
-                if (result == WAIT_OBJECT_0) break;
-                if (result == WAIT_OBJECT_0 + 1 && animation_timer_running_.load(std::memory_order_relaxed) && window_)
-                    PostMessageW(window_, kAnimationTickMessage, 0, 0);
-            }
-        });
+        try {
+            animation_timer_thread_ = std::thread([this] {
+                const HANDLE handles[]{animation_shutdown_event_, animation_waitable_timer_};
+                for (;;) {
+                    const DWORD result = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+                    if (result != WAIT_OBJECT_0 + 1) break;
+                    const auto generation = timer_generation_.load();
+                    if (!generation) continue;
+                    std::uint64_t empty = 0;
+                    if (!animation_tick_pending_.compare_exchange_strong(empty, generation)) continue;
+                    // 消息队列临时满时原地等待，绝不循环生成新的刷新请求。
+                    while (timer_generation_.load() == generation) {
+                        if (PostMessageW(window_, kAnimationTickMessage, generation, 0)) break;
+                        if (WaitForSingleObject(animation_shutdown_event_, 8) != WAIT_TIMEOUT) return;
+                    }
+                    if (timer_generation_.load() != generation) {
+                        auto stale = generation;
+                        (void)animation_tick_pending_.compare_exchange_strong(stale, 0);
+                    }
+                }
+            });
+        } catch (...) { /* 线程创建失败时使用窗口计时器。 */ }
     }
     creation_error_ = S_OK;
     return true;
 }
 
 bool WheelWindow::show(POINT center, std::vector<smk::core::WheelSlot> slots,
-    const smk::core::AppSettings& settings) {
+    const smk::core::AppSettings& settings, std::optional<smk::core::WheelAppearance> preview) try {
+    requested_ms_ = now_ms();
+    first_visible_ms_ = -1.0;
+    stop_animation_timer();
+    smk::windows::cancel_shortcut_icon_requests(window_);
+    if (visible_) { ShowWindow(window_, SW_HIDE); visible_ = false; }
     ++visual_generation_;
     center_screen_ = center;
+    const auto& old_theme = settings_.theme;
+    const auto& next_theme = settings.theme;
+    if (old_theme.sector_color != next_theme.sector_color ||
+        old_theme.sector_hover_color != next_theme.sector_hover_color ||
+        old_theme.text_color != next_theme.text_color ||
+        old_theme.center_color != next_theme.center_color ||
+        old_theme.muted_text_color != next_theme.muted_text_color)
+        brushes_ready_ = false;
     settings_ = settings;
+    session_preview_ = preview;
+    if (session_preview_) session_preview_->apply_to(settings_.wheel);
     quick_settings_mode_ = false;
     quick_items_.clear();
     quick_visual_cache_.clear();
@@ -191,28 +230,32 @@ bool WheelWindow::show(POINT center, std::vector<smk::core::WheelSlot> slots,
     rendered_frames_ = 0;
     const UINT dpi = dpi_for_point(center);
     coordinates_ = {static_cast<double>(center.x), static_cast<double>(center.y), dpi / 96.0};
-    text_format_.Reset();
-    quick_copy_text_format_.Reset();
-    extended_text_format_.Reset();
-    ellipsis_sign_.Reset();
-    creation_error_ = dwrite_factory_->CreateTextFormat(L"Microsoft YaHei UI", nullptr,
-        DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-        static_cast<float>(12.0 * coordinates_.dpi_scale), L"zh-CN", text_format_.GetAddressOf());
-    if (SUCCEEDED(creation_error_)) creation_error_ = dwrite_factory_->CreateTextFormat(L"Microsoft YaHei UI", nullptr,
-        DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-        static_cast<float>(14.0 * coordinates_.dpi_scale), L"zh-CN", quick_copy_text_format_.GetAddressOf());
-    if (SUCCEEDED(creation_error_)) creation_error_ = dwrite_factory_->CreateTextFormat(L"Microsoft YaHei UI", nullptr,
-        DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-        static_cast<float>(10.5 * coordinates_.dpi_scale), L"zh-CN", extended_text_format_.GetAddressOf());
-    if (FAILED(creation_error_)) return false;
-    for (auto* format : {text_format_.Get(), quick_copy_text_format_.Get(), extended_text_format_.Get()}) {
-        format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    if (font_dpi_ != dpi) {
+        font_dpi_ = 0;
+        text_format_.Reset();
+        quick_copy_text_format_.Reset();
+        extended_text_format_.Reset();
+        ellipsis_sign_.Reset();
+        creation_error_ = dwrite_factory_->CreateTextFormat(L"Microsoft YaHei UI", nullptr,
+            DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            static_cast<float>(12.0 * coordinates_.dpi_scale), L"zh-CN", text_format_.GetAddressOf());
+        if (SUCCEEDED(creation_error_)) creation_error_ = dwrite_factory_->CreateTextFormat(L"Microsoft YaHei UI", nullptr,
+            DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            static_cast<float>(14.0 * coordinates_.dpi_scale), L"zh-CN", quick_copy_text_format_.GetAddressOf());
+        if (SUCCEEDED(creation_error_)) creation_error_ = dwrite_factory_->CreateTextFormat(L"Microsoft YaHei UI", nullptr,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            static_cast<float>(10.5 * coordinates_.dpi_scale), L"zh-CN", extended_text_format_.GetAddressOf());
+        if (FAILED(creation_error_)) return false;
+        for (auto* format : {text_format_.Get(), quick_copy_text_format_.Get(), extended_text_format_.Get()}) {
+            format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        }
+        DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+        (void)dwrite_factory_->CreateEllipsisTrimmingSign(extended_text_format_.Get(), ellipsis_sign_.GetAddressOf());
+        if (ellipsis_sign_) (void)extended_text_format_->SetTrimming(&trimming, ellipsis_sign_.Get());
+        font_dpi_ = dpi;
     }
-    DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
-    (void)dwrite_factory_->CreateEllipsisTrimmingSign(extended_text_format_.Get(), ellipsis_sign_.GetAddressOf());
-    if (ellipsis_sign_) (void)extended_text_format_->SetTrimming(&trimming, ellipsis_sign_.Get());
     const double padding = settings_.wheel.radius * 0.06;
     double visual_radius = settings_.wheel.radius + padding;
     if (smk::core::extended_wheel_available(settings_)) {
@@ -281,6 +324,8 @@ bool WheelWindow::show(POINT center, std::vector<smk::core::WheelSlot> slots,
     } else {
         global_scale_ = 1.0;
         global_opacity_ = settings_.wheel.opacity;
+        global_scale_track_.set(global_scale_);
+        global_opacity_track_.set(global_opacity_);
     }
     if (!render_frame()) {
         hide_immediately();
@@ -292,12 +337,17 @@ bool WheelWindow::show(POINT center, std::vector<smk::core::WheelSlot> slots,
         global_scale_track_.begin(global_scale_, 1.0, animation_start, kShowMs, smk::core::Easing::cubic_out);
         global_opacity_track_.begin(global_opacity_, settings_.wheel.opacity, animation_start, kShowMs, smk::core::Easing::cubic_out);
         ensure_animation_timer();
-        next_animation_frame_ms_ = animation_start + kAnimationFrameMs;
     }
-    return true;
+    return visible();
+} catch (...) {
+    hide_immediately();
+    release_unused_cache();
+    return false;
 }
 
 void WheelWindow::reset_mode_selection(std::size_t count) {
+    stop_animation_timer();
+    smk::windows::cancel_shortcut_icon_requests(window_);
     ++visual_generation_;
     selected_index_ = selected_extended_slot_ = -1;
     active_extended_direction_ = smk::core::ExtendedDirection::none;
@@ -319,6 +369,7 @@ bool WheelWindow::show_quick_settings(const smk::core::QuickSettingsDraft& draft
     quick_items_ = draft.items();
     reset_mode_selection(quick_items_.size());
     rebuild_quick_visual_cache();
+    if (animation_active()) ensure_animation_timer();
     return render_or_fail();
 }
 
@@ -329,10 +380,12 @@ bool WheelWindow::show_clipboard_slots(std::vector<smk::core::WheelSlot> slots,
     quick_items_.clear();
     quick_visual_cache_.clear();
     settings_ = settings;
+    if (session_preview_) session_preview_->apply_to(settings_.wheel);
     slots_ = std::move(slots);
     reset_mode_selection(slots_.size());
     rebuild_image_cache();
     rebuild_visual_cache();
+    if (animation_active()) ensure_animation_timer();
     return render_or_fail();
 }
 
@@ -390,6 +443,7 @@ void WheelWindow::update_pointer(POINT screen_point) {
         extended_direction = smk::core::resolve_extended_direction(
             settings_, distance, dx, dy, active_extended_direction_);
         set_active_extended_direction(extended_direction);
+        if (!visible()) return; // 绘制失败已经取消会话，不能继续沿用旧选择。
         if (extended_direction != smk::core::ExtendedDirection::none)
             next_extended = smk::core::hit_test_extended_slot(
                 settings_, extended_direction, dx, dy, selected_extended_slot_);
@@ -435,7 +489,6 @@ void WheelWindow::update_selection(int next, int next_extended, [[maybe_unused]]
     }
     if (settings_.wheel.animation_enabled) {
         ensure_animation_timer();
-        next_animation_frame_ms_ = std::min(next_animation_frame_ms_, now);
     } else {
         for (std::size_t index = 0; index < selection_tracks_.size(); ++index) {
             const double target = static_cast<int>(index) == selected_index_ ? 1.04 : 1.0;
@@ -476,6 +529,8 @@ void WheelWindow::set_active_extended_direction(smk::core::ExtendedDirection dir
 
 void WheelWindow::hide() {
     if (!visible_ || hiding_) return;
+    stop_animation_timer();
+    smk::windows::cancel_shortcut_icon_requests(window_);
     ++visual_generation_;
     selected_index_ = -1;
     selected_extended_slot_ = -1;
@@ -621,19 +676,35 @@ LRESULT CALLBACK WheelWindow::window_proc(HWND window, UINT message, WPARAM wpar
         self->window_ = window;
         SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
     }
-    return self ? self->handle_message(message, wparam, lparam) : DefWindowProcW(window, message, wparam, lparam);
+    if (!self) return DefWindowProcW(window, message, wparam, lparam);
+    try { return self->handle_message(message, wparam, lparam); }
+    catch (...) {
+        self->hide_immediately();
+        try { if (self->failure_callback_) self->failure_callback_(); } catch (...) {}
+        return 0;
+    }
 }
 
 LRESULT WheelWindow::handle_message(UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message >= kIconMessage && message < kIconMessage + smk::core::kExtendedSlotCount) {
+        if (visible() && !quick_settings_mode_ && wparam == visual_generation_)
+            refresh_extended_icon(message - kIconMessage);
+        return 0;
+    }
     switch (message) {
-    case kRenderMessage:
-        if (visible_ && static_cast<std::uint64_t>(wparam) == visual_generation_) (void)render_or_fail();
+    case kAnimationTickMessage: {
+        std::uint64_t posted = wparam;
+        if (posted && animation_tick_pending_.compare_exchange_strong(posted, 0)
+            && wparam == timer_generation_.load()) update_animation();
         return 0;
-    case kAnimationTickMessage:
-        if (animation_timer_running_.load(std::memory_order_relaxed)) update_animation();
-        return 0;
+    }
     case WM_TIMER:
-        if (wparam == kAnimationTimer) { update_animation(); return 0; }
+        if (fallback_timer_ && wparam == fallback_timer_ && wparam == timer_generation_.load()) {
+            KillTimer(window_, fallback_timer_);
+            fallback_timer_ = 0;
+            update_animation();
+            return 0;
+        }
         break;
     case WM_PAINT: {
         PAINTSTRUCT paint{};
@@ -662,6 +733,7 @@ bool WheelWindow::ensure_surface(UINT width, UINT height) {
     dib_ = CreateDIBSection(memory_dc_, &info, DIB_RGB_COLORS, &dib_pixels_, nullptr, 0);
     if (!memory_dc_ || !dib_) { discard_surface(); return false; }
     previous_bitmap_ = SelectObject(memory_dc_, dib_);
+    if (!previous_bitmap_ || !dib_pixels_) { discard_surface(); return false; }
     D2D1_RENDER_TARGET_PROPERTIES properties = D2D1::RenderTargetProperties(
         D2D1_RENDER_TARGET_TYPE_DEFAULT,
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
@@ -675,6 +747,7 @@ bool WheelWindow::ensure_surface(UINT width, UINT height) {
 }
 
 void WheelWindow::discard_surface() {
+    brushes_ready_ = false;
     visual_cache_.clear();
     quick_visual_cache_.clear();
     extended_visual_cache_.clear();
@@ -694,12 +767,18 @@ void WheelWindow::discard_surface() {
 }
 
 void WheelWindow::rebuild_image_cache() {
+    auto previous = std::move(image_cache_);
     image_cache_.assign(slots_.size(), {});
     if (!render_target_ || !wic_factory_) return;
     for (std::size_t index = 0; index < slots_.size(); ++index) {
         if (!slots_[index].entry || !slots_[index].entry->is_image_content) continue;
         auto& entry = *slots_[index].entry;
         if (!entry.has_image_preview()) continue;
+        if (index < previous.size() && previous[index] && index < visual_cache_.size()
+            && same_source(visual_cache_[index].image_source, entry.preview_image_png_bytes)) {
+            image_cache_[index] = std::move(previous[index]);
+            continue;
+        }
         const auto& png = entry.preview_image_bytes();
         Microsoft::WRL::ComPtr<IWICStream> stream;
         Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
@@ -720,6 +799,7 @@ void WheelWindow::rebuild_image_cache() {
 
 bool WheelWindow::rebuild_brush_cache() {
     if (!render_target_) return false;
+    if (brushes_ready_) return true;
     const auto create = [&](const D2D1_COLOR_F& color, auto& brush, float opacity = 1.0f) {
         brush.Reset();
         const HRESULT result = render_target_->CreateSolidColorBrush(color, brush.GetAddressOf());
@@ -747,28 +827,41 @@ bool WheelWindow::rebuild_brush_cache() {
     Microsoft::WRL::ComPtr<ID2D1GradientStopCollection> stop_collection;
     if (FAILED(render_target_->CreateGradientStopCollection(stops, 2, stop_collection.GetAddressOf()))) return false;
     extended_selected_brush_.Reset();
-    return SUCCEEDED(render_target_->CreateLinearGradientBrush(
+    brushes_ready_ = SUCCEEDED(render_target_->CreateLinearGradientBrush(
         D2D1::LinearGradientBrushProperties(
             D2D1::Point2F(surface_width_ * 0.34f, surface_height_ * 0.28f),
             D2D1::Point2F(surface_width_ * 0.68f, surface_height_ * 0.72f)),
         stop_collection.Get(), extended_selected_brush_.GetAddressOf()));
+    return brushes_ready_;
 }
 
 void WheelWindow::rebuild_visual_cache() {
     if (quick_settings_mode_) { rebuild_quick_visual_cache(); return; }
-    visual_cache_.assign(slots_.size(), {});
-    if (!render_target_ || !d2d_factory_ || !dwrite_factory_ || !rebuild_brush_cache()) return;
+    // 每个槽位最多保留一份有效排版；改变几何参数时才重建扇区及其内容。
+    if (slots_.size() != visual_cache_.size() || cached_scale_ != coordinates_.dpi_scale ||
+        cached_radius_ != settings_.wheel.radius || cached_inner_ != settings_.wheel.inner_dead_zone_radius) {
+        visual_cache_.assign(slots_.size(), {});
+        cached_scale_ = coordinates_.dpi_scale;
+        cached_radius_ = settings_.wheel.radius;
+        cached_inner_ = settings_.wheel.inner_dead_zone_radius;
+    }
+    if (!render_target_ || !d2d_factory_ || !dwrite_factory_ || !rebuild_brush_cache()) {
+        discard_surface();
+        return;
+    }
     const float dpi = static_cast<float>(coordinates_.dpi_scale);
     const D2D1_POINT_2F center{surface_width_ / 2.0f, surface_height_ / 2.0f};
 
     const auto cache_text = [&](SlotVisualCache& cache, const smk::core::ClipboardEntry& entry,
                                 const std::vector<smk::core::TextLineSlot>& line_slots,
                                 double font_size, double line_height) {
-        const auto text = smk::core::normalize_preview_text(entry.plain_text, entry.display_text);
-        if (text.empty() || line_slots.empty()) return;
+        if (line_slots.empty()) return;
         std::vector<double> widths;
         widths.reserve(line_slots.size());
         for (const auto& slot : line_slots) widths.push_back(slot.width);
+        const auto text = smk::core::normalize_preview_for_layout(
+            entry.plain_text, entry.display_text, widths, font_size);
+        if (text.empty()) return;
         const auto wrapped = smk::core::wrap_preview_text_centered(text, widths, font_size);
         IDWriteTextFormat* format = entry.is_quick_copy ? quick_copy_text_format_.Get() : text_format_.Get();
         for (std::size_t line_index = 0; line_index < wrapped.lines.size(); ++line_index) {
@@ -800,17 +893,38 @@ void WheelWindow::rebuild_visual_cache() {
         const auto metrics = smk::core::make_concentric_sector_metrics(raw_inner, raw_outer, step);
         for (std::size_t index = 0; index < visual_cache_.size(); ++index) {
             auto& cache = visual_cache_[index];
+            const auto& item = slots_[index].entry;
+            if (cache.geometry && cache.occupied == item.has_value()) {
+                if (!item) continue;
+                const bool unchanged = item->is_quick_copy == cache.quick &&
+                    (cache.quick || (same_source(cache.plain_source, item->plain_text.storage()) &&
+                                     same_source(cache.display_source, item->display_text.storage()))) &&
+                    cache.image == item->is_image_content &&
+                    same_source(cache.image_source, item->preview_image_png_bytes) &&
+                    (!item->is_image_content || cache.has_image_destination == static_cast<bool>(image_cache_[index]));
+                if (unchanged) { ++layout_hits_; continue; }
+            }
+            auto geometry = std::move(cache.geometry);
+            cache = {};
+            cache.geometry = std::move(geometry);
             const double raw_start = -90.0 + index * step;
             const double raw_end = raw_start + step;
             const double start = raw_start;
             const double end = raw_end;
-            cache.geometry = create_parallel_rounded_sector_geometry(center,
+            if (!cache.geometry) cache.geometry = create_parallel_rounded_sector_geometry(center,
                 static_cast<float>(metrics.inner_radius), static_cast<float>(metrics.outer_radius),
                 static_cast<float>(start), static_cast<float>(end), static_cast<float>(metrics.side_inset),
                 kCircleCornerRadius * dpi);
             cache.selection_origin = center;
-            if (!slots_[index].entry || !cache.geometry) continue;
+            if (!cache.geometry) { discard_surface(); return; }
+            if (!slots_[index].entry) continue;
             const auto& entry = *slots_[index].entry;
+            cache.occupied = true;
+            cache.quick = entry.is_quick_copy;
+            cache.image = entry.is_image_content;
+            cache.plain_source = entry.plain_text.storage();
+            cache.display_source = entry.display_text.storage();
+            cache.image_source = entry.preview_image_png_bytes;
             const double font_size = (entry.is_quick_copy ? 14.0 : 12.0) * dpi;
             const double line_height = font_size * 1.25;
             const double inner_margin = std::max(22.0 * dpi, font_size * 1.8);
@@ -852,7 +966,10 @@ void WheelWindow::rebuild_visual_cache() {
 
 void WheelWindow::rebuild_quick_visual_cache() {
     quick_visual_cache_.assign(quick_items_.size(), {});
-    if (!render_target_ || !dwrite_factory_ || quick_items_.empty() || !rebuild_brush_cache()) return;
+    if (!render_target_ || !dwrite_factory_ || quick_items_.empty() || !rebuild_brush_cache()) {
+        discard_surface();
+        return;
+    }
     const float dpi = static_cast<float>(coordinates_.dpi_scale);
     const D2D1_POINT_2F center{surface_width_ / 2.0f, surface_height_ / 2.0f};
     const double step = 360.0 / quick_items_.size();
@@ -886,7 +1003,7 @@ void WheelWindow::rebuild_quick_visual_cache() {
             static_cast<float>(metrics.inner_radius), static_cast<float>(metrics.outer_radius),
             static_cast<float>(start), static_cast<float>(start + step),
             static_cast<float>(metrics.side_inset), kCircleCornerRadius * dpi);
-        if (!cache.geometry) continue;
+        if (!cache.geometry) { discard_surface(); return; }
         (void)render_target_->CreateLayer(nullptr, cache.content_layer.GetAddressOf());
         const std::wstring_view status = item.is_action ? (item.enabled ? L"待清空" : L"")
             : (item.enabled ? L"开启" : L"关闭");
@@ -961,6 +1078,34 @@ void WheelWindow::rebuild_quick_visual_cache() {
     }
 }
 
+Microsoft::WRL::ComPtr<ID2D1Bitmap> WheelWindow::extended_icon(std::size_t index) {
+    Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
+    const auto& slot = settings_.wheel.extended_wheel.slots[index];
+    if (!slot.configured() || slot.shortcut_path.empty() || !render_target_ || !wic_factory_) return bitmap;
+    // 一个槽位一个消息编号，代次和当前绑定共同验证。未命中时保留图标区域作占位。
+    std::unique_ptr<std::remove_pointer_t<HICON>, IconCloser> icon(smk::windows::request_shortcut_icon(
+        slot.shortcut_path, static_cast<int>(std::lround(40.0 * coordinates_.dpi_scale)),
+        window_, kIconMessage + static_cast<UINT>(index), visual_generation_));
+    if (!icon) return bitmap;
+    Microsoft::WRL::ComPtr<IWICBitmap> source;
+    Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
+    if (SUCCEEDED(wic_factory_->CreateBitmapFromHICON(icon.get(), source.GetAddressOf())) &&
+        SUCCEEDED(wic_factory_->CreateFormatConverter(converter.GetAddressOf())) &&
+        SUCCEEDED(converter->Initialize(source.Get(), GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom)))
+        (void)render_target_->CreateBitmapFromWicBitmap(converter.Get(), nullptr, bitmap.GetAddressOf());
+    return bitmap;
+}
+
+void WheelWindow::refresh_extended_icon(std::size_t index) {
+    if (index >= extended_visual_cache_.size()) return;
+    auto& cache = extended_visual_cache_[index];
+    if (!cache.configured || cache.icon_destination.right <= cache.icon_destination.left) return;
+    cache.icon = extended_icon(index);
+    if (index < extended_visibilities_.size() && extended_visibilities_[index] > 0.0)
+        (void)render_or_fail();
+}
+
 void WheelWindow::rebuild_extended_visual_cache() {
     extended_visual_cache_.assign(smk::core::kExtendedSlotCount, {});
     if (!smk::core::extended_wheel_available(settings_) || !render_target_ || !extended_text_format_) return;
@@ -973,34 +1118,6 @@ void WheelWindow::rebuild_extended_visual_cache() {
         settings_.wheel.sector_gap_degrees, kCircleCornerRadius * dpi, dpi,
         1.04, 0.0);
 
-    const auto load_icon = [&](const std::wstring& path) -> Microsoft::WRL::ComPtr<ID2D1Bitmap> {
-        Microsoft::WRL::ComPtr<ID2D1Bitmap> result;
-        if (path.empty()) return result;
-        HICON icon = smk::windows::resolve_shortcut_icon(path,
-            static_cast<int>(std::lround(40.0 * coordinates_.dpi_scale)));
-        if (!icon) {
-            SMK_DIAGNOSTIC_EVENT("wheel.extended_icon", L"result=resolve_failed");
-            return result;
-        }
-        Microsoft::WRL::ComPtr<IWICBitmap> source;
-        Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
-        const HRESULT source_result = wic_factory_->CreateBitmapFromHICON(icon, source.GetAddressOf());
-        const HRESULT converter_result = SUCCEEDED(source_result)
-            ? wic_factory_->CreateFormatConverter(converter.GetAddressOf()) : E_FAIL;
-        const HRESULT initialize_result = SUCCEEDED(converter_result)
-            ? converter->Initialize(source.Get(), GUID_WICPixelFormat32bppPBGRA,
-                WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom) : E_FAIL;
-        [[maybe_unused]] const HRESULT bitmap_result = SUCCEEDED(initialize_result)
-            ? render_target_->CreateBitmapFromWicBitmap(converter.Get(), nullptr, result.GetAddressOf()) : E_FAIL;
-        SMK_DIAGNOSTIC_EVENT("wheel.extended_icon", std::format(
-            L"result={} source={:#x} converter={:#x} initialize={:#x} bitmap={:#x}",
-            result ? L"success" : L"failed", static_cast<unsigned>(source_result),
-            static_cast<unsigned>(converter_result), static_cast<unsigned>(initialize_result),
-            static_cast<unsigned>(bitmap_result)));
-        DestroyIcon(icon);
-        return result;
-    };
-
     for (int index = 0; index < smk::core::kExtendedSlotCount; ++index) {
         auto& cache = extended_visual_cache_[static_cast<std::size_t>(index)];
         const auto& slot = settings_.wheel.extended_wheel.slots[static_cast<std::size_t>(index)];
@@ -1010,6 +1127,7 @@ void WheelWindow::rebuild_extended_visual_cache() {
             static_cast<float>(extended_visual_layout_.ring_outer_radius),
             static_cast<float>(visual.logical.start_degrees), static_cast<float>(visual.logical.end_degrees),
             kCircleCornerRadius * dpi);
+        if (!cache.geometry) { discard_surface(); return; }
         cache.configured = slot.configured();
         if (!cache.configured) continue;
         cache.content_center = D2D1::Point2F(
@@ -1026,7 +1144,7 @@ void WheelWindow::rebuild_extended_visual_cache() {
             cache.icon_destination = D2D1::RectF(cache.content_center.x - icon_size * 0.5f, top,
                 cache.content_center.x + icon_size * 0.5f, top + icon_size);
             text_top = top + icon_size + 2.0f * dpi;
-            cache.icon = load_icon(slot.shortcut_path);
+            cache.icon = extended_icon(static_cast<std::size_t>(index));
         }
         cache.text_viewport = D2D1::RectF(cache.content_center.x - viewport_width * 0.5f, text_top,
             cache.content_center.x + viewport_width * 0.5f, text_top + text_height);
@@ -1065,7 +1183,7 @@ void WheelWindow::rebuild_extended_visual_cache() {
 }
 
 bool WheelWindow::render_frame() {
-    if (!visible_ || !render_target_ || !memory_dc_) return false;
+    if (!visible_ || !render_target_ || !memory_dc_ || !brushes_ready_) return false;
     const double render_started = now_ms();
     RECT bounds{0, 0, static_cast<LONG>(surface_width_), static_cast<LONG>(surface_height_)};
     const HRESULT bind = render_target_->BindDC(memory_dc_, &bounds);
@@ -1078,18 +1196,22 @@ bool WheelWindow::render_frame() {
         D2D1::SizeF(static_cast<float>(global_scale_), static_cast<float>(global_scale_)), center));
     if (quick_settings_mode_) draw_quick_settings(); else draw_circle();
     render_target_->SetTransform(D2D1::Matrix3x2F::Identity());
-    const HRESULT result = render_target_->EndDraw();
+    HRESULT result = render_target_->EndDraw();
+    if (force_surface_failure_) result = D2DERR_RECREATE_TARGET;
     if (result == D2DERR_RECREATE_TARGET) {
-        SMK_DIAGNOSTIC_EVENT("wheel.device_rebuild", std::format(L"generation={} frame={}", visual_generation_, rendered_frames_));
+        // 主轮盘是输入会话，不能等多轮重试留下不可见的可点击表面。
+        SMK_DIAGNOSTIC_EVENT("wheel.device_rebuild", std::format(L"generation={}", visual_generation_));
         const UINT width = surface_width_, height = surface_height_;
         discard_surface();
-        if (ensure_surface(width, height)) {
-            rebuild_image_cache();
-            rebuild_visual_cache();
-            return PostMessageW(window_, kRenderMessage,
-                static_cast<WPARAM>(visual_generation_), 0) != FALSE;
-        }
-        return false;
+        if (rebuilding_surface_ || !ensure_surface(width, height)) return false;
+        rebuild_image_cache();
+        rebuild_visual_cache();
+        struct RebuildGuard { // 限制每次绘制只同步重建一次。
+            bool& rebuilding;
+            ~RebuildGuard() { rebuilding = false; }
+        } guard{rebuilding_surface_};
+        rebuilding_surface_ = true;
+        return render_frame();
     }
     if (FAILED(result)) {
         SMK_DIAGNOSTIC_EVENT("wheel.end_draw_failed", std::format(
@@ -1104,7 +1226,15 @@ bool WheelWindow::render_frame() {
 #if defined(SMK_DIAGNOSTICS)
     const DWORD update_error = updated ? ERROR_SUCCESS : GetLastError();
 #endif
-    ReleaseDC(nullptr, screen);
+    if (screen) ReleaseDC(nullptr, screen);
+    if (updated && !rendered_frames_)
+        SMK_DIAGNOSTIC_EVENT("wheel.first_frame", std::format(
+            L"generation={} elapsed_ms={:.3f}", visual_generation_, now_ms() - requested_ms_));
+    if (updated && first_visible_ms_ < 0.0 && blend.SourceConstantAlpha > 0) {
+        first_visible_ms_ = now_ms() - requested_ms_;
+        SMK_DIAGNOSTIC_EVENT("wheel.first_visible", std::format(
+            L"generation={} elapsed_ms={:.3f}", visual_generation_, first_visible_ms_));
+    }
 #if defined(SMK_DIAGNOSTICS)
     if (rendered_frames_ < 4 || !updated) SMK_DIAGNOSTIC_EVENT("wheel.render_result", std::format(
         L"generation={} frame={} bind_dc=0x{:08X} end_draw=0x{:08X} update_layered={} win32_error={}",
@@ -1127,7 +1257,11 @@ bool WheelWindow::render_frame() {
 }
 
 bool WheelWindow::render_or_fail() {
-    if (render_frame()) return true;
+    try {
+        if (render_frame()) return true;
+    } catch (...) {
+        discard_surface();
+    }
     if (visible_) {
         SMK_DIAGNOSTIC_EVENT("wheel.render_cancel",
             std::format(L"generation={}", visual_generation_));
@@ -1137,8 +1271,7 @@ bool WheelWindow::render_or_fail() {
     return false;
 }
 
-void WheelWindow::update_animation() {
-    const double now = now_ms();
+double WheelWindow::animation_due_ms() const noexcept {
     double due_time = next_animation_frame_ms_;
     const auto include_deadline = [&](const smk::core::AnimationTrack& track) {
         if (track.active) due_time = due_time < 0.0
@@ -1151,7 +1284,13 @@ void WheelWindow::update_animation() {
     for (const auto& track : extended_visibility_tracks_) include_deadline(track);
     for (const auto& track : extended_visibility_scale_tracks_) include_deadline(track);
     for (const auto& track : extended_selection_tracks_) include_deadline(track);
-    if (due_time >= 0.0 && now + 0.25 < due_time) return;
+    return due_time;
+}
+
+void WheelWindow::update_animation() {
+    const double now = now_ms();
+    const double due_time = animation_due_ms();
+    if (due_time >= 0.0 && now < due_time) { arm_animation_timer(); return; }
     if (next_animation_frame_ms_ < 0.0) next_animation_frame_ms_ = now;
     const bool animation_deadline_frame = due_time + 0.25 < next_animation_frame_ms_;
     if (!animation_deadline_frame) {
@@ -1191,39 +1330,62 @@ void WheelWindow::update_animation() {
     if (!render_or_fail()) return;
     if (hiding_ && !global_opacity_track_.active) { hide_immediately(); return; }
     if (!animation_active()) stop_animation_timer();
+    else arm_animation_timer();
 }
 
 void WheelWindow::ensure_animation_timer() {
-    if (!window_ || animation_timer_running_.load(std::memory_order_relaxed)) return;
+    if (!window_ || !visible_ || timer_generation_.load()) return;
     high_resolution_timer_active_ = timeBeginPeriod(1) == TIMERR_NOERROR;
-    if (animation_waitable_timer_ && animation_timer_thread_.joinable()) {
-        LARGE_INTEGER due_time{};
-        due_time.QuadPart = -static_cast<LONGLONG>(kAnimationWakeMs) * 10'000LL;
-        animation_timer_running_.store(SetWaitableTimer(
-            animation_waitable_timer_, &due_time, kAnimationWakeMs, nullptr, nullptr, FALSE) != FALSE,
-            std::memory_order_relaxed);
-    }
-    if (!animation_timer_running_.load(std::memory_order_relaxed)) {
-        fallback_window_timer_active_ = SetTimer(window_, kAnimationTimer, kAnimationWakeMs, nullptr) != 0;
-        animation_timer_running_.store(fallback_window_timer_active_, std::memory_order_relaxed);
-    }
-    const double now = now_ms();
-    next_animation_frame_ms_ = now + kAnimationFrameMs;
+    timer_generation_.store(++timer_serial_);
+    // 静止后首次悬停保留原有 4 毫秒反馈，后续按目标帧时钟单次唤醒。
+    const bool selection_start = !hiding_ && !global_opacity_track_.active
+        && (selected_index_ >= 0 || selected_extended_slot_ >= 0 ||
+            active_extended_direction_ != smk::core::ExtendedDirection::none);
+    next_animation_frame_ms_ = now_ms() + (selection_start ? 4.0 : kAnimationFrameMs);
     last_animation_frame_ms_ = -1.0;
     skipped_animation_frames_ = 0;
     SMK_DIAGNOSTIC_EVENT("wheel.frame_clock", std::format(
-        L"state=start wake_ms={} target_ms={:.3f} clock_resolution={} waitable_high_resolution={}",
-        kAnimationWakeMs, kAnimationFrameMs, high_resolution_timer_active_, waitable_timer_high_resolution_));
-    if (!animation_timer_running_.load(std::memory_order_relaxed) && high_resolution_timer_active_) {
-        timeEndPeriod(1);
-        high_resolution_timer_active_ = false;
-    }
+        L"state=start target_ms={:.3f} clock_resolution={} waitable_high_resolution={}",
+        kAnimationFrameMs, high_resolution_timer_active_, waitable_timer_high_resolution_));
+    arm_animation_timer();
 }
+
+void WheelWindow::arm_animation_timer() {
+    if (!timer_generation_.load() || !visible_) return;
+    const auto delay = std::max(0.1, animation_due_ms() - now_ms());
+    if (!force_timer_failure_ && animation_waitable_timer_ && animation_timer_thread_.joinable()) {
+        LARGE_INTEGER due{};
+        due.QuadPart = -static_cast<LONGLONG>(std::ceil(delay * 10'000.0));
+        if (SetWaitableTimer(animation_waitable_timer_, &due, 0, nullptr, nullptr, FALSE)) return;
+    }
+    if (!force_timer_failure_) {
+        fallback_timer_ = SetTimer(window_, timer_generation_.load(), static_cast<UINT>(std::ceil(delay)), nullptr);
+        if (fallback_timer_) return;
+    }
+    settle_animation();
+}
+
+void WheelWindow::settle_animation() {
+    stop_animation_timer();
+    if (hiding_) { hide_immediately(); return; }
+    global_scale_track_.set(global_scale_ = 1.0);
+    global_opacity_track_.set(global_opacity_ = settings_.wheel.opacity);
+    const auto finish = [](auto& tracks, auto& values) {
+        for (std::size_t i = 0; i < tracks.size(); ++i) tracks[i].set(values[i] = tracks[i].to);
+    };
+    finish(selection_tracks_, selection_scales_);
+    finish(extended_visibility_tracks_, extended_visibilities_);
+    finish(extended_visibility_scale_tracks_, extended_visibility_scales_);
+    finish(extended_selection_tracks_, extended_selection_scales_);
+    (void)render_or_fail();
+}
+
 void WheelWindow::stop_animation_timer() {
-    animation_timer_running_.store(false, std::memory_order_relaxed);
+    if (!timer_generation_.exchange(0)) return;
+    animation_tick_pending_.store(0);
     if (animation_waitable_timer_) CancelWaitableTimer(animation_waitable_timer_);
-    if (window_ && fallback_window_timer_active_) KillTimer(window_, kAnimationTimer);
-    fallback_window_timer_active_ = false;
+    if (window_ && fallback_timer_) KillTimer(window_, fallback_timer_);
+    fallback_timer_ = 0;
     if (high_resolution_timer_active_) timeEndPeriod(1);
     high_resolution_timer_active_ = false;
     next_animation_frame_ms_ = -1.0;
@@ -1232,9 +1394,11 @@ void WheelWindow::stop_animation_timer() {
 }
 void WheelWindow::hide_immediately() {
     stop_animation_timer();
+    smk::windows::cancel_shortcut_icon_requests(window_);
     if (window_) ShowWindow(window_, SW_HIDE);
     visible_ = false; hiding_ = false; selected_index_ = -1;
-    slots_.clear(); image_cache_.clear(); visual_cache_.clear();
+    slots_.clear();
+    if (trim_on_hide_) release_unused_cache();
     quick_settings_mode_ = false; quick_items_.clear(); quick_visual_cache_.clear();
     selection_tracks_.clear(); selection_scales_.clear();
     selected_extended_slot_ = -1;
@@ -1243,6 +1407,11 @@ void WheelWindow::hide_immediately() {
     extended_visibility_tracks_.clear(); extended_visibility_scale_tracks_.clear(); extended_selection_tracks_.clear();
     extended_visibilities_.clear(); extended_visibility_scales_.clear(); extended_selection_scales_.clear();
 }
+void WheelWindow::release_unused_cache() noexcept {
+    trim_on_hide_ = visible_;
+    if (!visible_) discard_surface();
+}
+
 bool WheelWindow::animation_active() const noexcept {
     if (global_scale_track_.active || global_opacity_track_.active) return true;
     const auto any_active = [](const auto& tracks) {
@@ -1532,6 +1701,15 @@ void WheelWindow::draw_extended_actions() {
         if (cache.icon) render_target_->DrawBitmap(cache.icon.Get(), cache.icon_destination,
             content_opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
         text_brush_->SetOpacity(content_opacity);
+        if (!cache.icon && cache.icon_destination.right > cache.icon_destination.left) {
+            const auto& bounds = cache.icon_destination;
+            const auto inset = (bounds.right - bounds.left) * 0.15f;
+            const auto placeholder = D2D1::RectF(bounds.left + inset, bounds.top + inset,
+                bounds.right - inset, bounds.bottom - inset);
+            render_target_->DrawRoundedRectangle(D2D1::RoundedRect(placeholder, 2.0f, 2.0f), text_brush_.Get());
+            render_target_->DrawLine(D2D1::Point2F(placeholder.left, placeholder.top + inset),
+                D2D1::Point2F(placeholder.right, placeholder.top + inset), text_brush_.Get());
+        }
         render_target_->PushAxisAlignedClip(cache.text_viewport, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         if (selected && cache.marquee_layout && cache.marquee_cycle_width > 0.0f) {
             const double elapsed = std::max(0.0, now - extended_selection_started_ms_ - kExtendedMarqueeLeadInMs);

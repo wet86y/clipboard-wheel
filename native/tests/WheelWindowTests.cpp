@@ -8,6 +8,7 @@
 #include <shobjidl.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstdint>
@@ -40,6 +41,14 @@ int environment_integer(const wchar_t* name, int fallback) {
 
 int main() {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    // 可选独立桌面，仅用于无前台干扰的连续帧基准和资源回归。
+    HDESK isolated = nullptr;
+    const auto original = GetThreadDesktop(GetCurrentThreadId());
+    if (environment_integer(L"SMK_WHEEL_TEST_ISOLATED", 0)) {
+        const auto desktop = L"SuperMiddleKeyWheelTest" + std::to_wstring(GetCurrentProcessId());
+        isolated = CreateDesktopW(desktop.c_str(), nullptr, nullptr, 0, GENERIC_ALL, nullptr);
+        if (!isolated || !SetThreadDesktop(isolated)) return EXIT_FAILURE;
+    }
     if (FAILED(OleInitialize(nullptr))) return EXIT_FAILURE;
     smk::windows::diagnostic_initialize();
     wchar_t executable[32768]{};
@@ -181,6 +190,9 @@ int main() {
         (void)wheel.show(center, slots, settings);
         pump_for(80);
         if (std::filesystem::exists(shortcut_path)) {
+            // 异步外壳首次加载可能晚于显示动画结束，单独等待结果，不延长动画断言。
+            const auto deadline = GetTickCount64() + 3000;
+            while (!wheel.cached_extended_icon_count_for_testing() && GetTickCount64() < deadline) pump_for(10);
             const auto icon_count = wheel.cached_extended_icon_count_for_testing();
             if (icon_count != 1) std::cerr << "extended_icon_count=" << icon_count << '\n';
             expect(icon_count == 1,
@@ -307,10 +319,117 @@ int main() {
         expect(compact_marquee_count > 0, "极窄圆环中溢出的名称仍循环滚动，避免固定裁切内容");
         wheel.hide();
         pump_for(80);
+
+        // 不处理消息时，时钟只能有一个待消费通知，切换代次后原通知必须失效。
+        settings.wheel.radius = 120;
+        settings.wheel.inner_dead_zone_radius = 30;
+        expect(wheel.show(center, slots, settings), "动画测试轮盘可显示");
+        expect(wheel.first_visible_ms_for_testing() < 0, "初始全透明帧不计入首次可见");
+        Sleep(85);
+        MSG tick{};
+        unsigned int queued = 0;
+        while (PeekMessageW(&tick, window, WM_APP + 73, WM_APP + 73, PM_REMOVE)) ++queued;
+        if (environment_integer(L"SMK_WHEEL_TEST_BENCHMARK", 0))
+            std::cout << "85 毫秒积压通知=" << queued << '\n';
+        expect(queued <= 1, "界面繁忙时主轮盘动画消息不会积压");
+        expect(wheel.show(center, slots, settings), "重复开启能够创建新时钟");
+        const auto old_frames = wheel.rendered_frame_count_for_testing();
+        if (queued) DispatchMessageW(&tick);
+        expect(old_frames == wheel.rendered_frame_count_for_testing(), "过期动画消息不会绘制新会话");
+        pump_for(110);
+        expect(wheel.first_visible_ms_for_testing() >= 0.0 && wheel.layout_hits_for_testing() > 0,
+            "首个非透明帧可测量且重复打开复用排版");
+        wheel.hide_immediately();
+        wheel.release_unused_cache();
+        expect(wheel.cached_image_preview_count_for_testing() == 0 && wheel.cached_text_line_count_for_testing() == 0,
+            "历史超预算可释放轮盘预览及排版资源");
+
+        wheel.force_timer_failure_for_testing(true);
+        expect(wheel.show(center, slots, settings) && wheel.first_visible_ms_for_testing() >= 0.0,
+            "两种计时器均不可用时立即提交非透明帧");
+        wheel.update_pointer({center.x + 65, center.y - 65});
+        expect(wheel.rendered_frame_count_for_testing() >= 3, "无时钟时选中效果立即生效");
+        wheel.hide();
+        expect(!IsWindowVisible(window) && !wheel.visible(), "无时钟时立即隐藏窗口");
+        wheel.force_timer_failure_for_testing(false);
+        wheel.force_surface_failure_for_testing(true);
+        expect(!wheel.show(center, slots, settings) && !wheel.visible() && !IsWindowVisible(window),
+            "持续设备丢失时同步重建有上限，并取消不可见轮盘");
+        wheel.force_surface_failure_for_testing(false);
+        expect(wheel.show(center, slots, settings), "设备恢复后能够重新显示");
+        wheel.hide_immediately();
+
+        // 设置窗口只提供外观，检查实际显示范围、死区判定和透明度在轮盘模式切换中一致。
+        auto committed = settings;
+        committed.wheel.animation_enabled = false;
+        const POINT probe{center.x, center.y + static_cast<LONG>(50.0*wheel_dpi_scale)};
+        const smk::core::WheelAppearance appearance{176,70,.52};
+        expect(wheel.show(center,slots,committed,appearance) && wheel.is_center_point(probe) &&
+            wheel.opacity_for_testing() == .52, "中键唤起使用当前死区与透明度草稿");
+        RECT preview_bounds{}, saved_bounds{};
+        GetWindowRect(window,&preview_bounds);
+        expect(wheel.show_quick_settings(draft) && wheel.show_clipboard_slots(slots,committed)
+            && wheel.is_center_point(probe) && wheel.opacity_for_testing() == .52,
+            "同次中键会话切换模式时保留预览");
+        wheel.hide_immediately();
+        expect(wheel.show(center,slots,committed) && !wheel.is_center_point(probe)
+            && wheel.opacity_for_testing() == committed.wheel.opacity, "无预览的下次会话恢复保存的配置");
+        GetWindowRect(window,&saved_bounds);
+        expect(preview_bounds.right-preview_bounds.left > saved_bounds.right-saved_bounds.left,
+            "临时半径改变实际轮盘窗口大小");
+        wheel.hide_immediately();
+
+        // 基准开关只在测试程序内生效，不把机器相关耗时作为功能断言。
+        const auto cycles = environment_integer(L"SMK_WHEEL_TEST_BENCHMARK", 0);
+        if (cycles > 0) {
+            std::vector<double> visible_times;
+            for (int i = 0; i < cycles; ++i) {
+                if (!wheel.show(center, slots, settings)) break;
+                const auto until = GetTickCount64() + 1000;
+                while (wheel.first_visible_ms_for_testing() < 0 && GetTickCount64() < until) pump_for(1);
+                if (wheel.first_visible_ms_for_testing() >= 0)
+                    visible_times.push_back(wheel.first_visible_ms_for_testing());
+                wheel.hide_immediately();
+            }
+            expect(visible_times.size() == static_cast<std::size_t>(cycles), "每次基准唤起都有实际可见帧");
+            if (!visible_times.empty()) {
+                std::sort(visible_times.begin(), visible_times.end());
+                std::cout << "首个可见帧样本=" << visible_times.size()
+                    << " 中位毫秒=" << visible_times[visible_times.size() / 2]
+                    << " 第95百分位毫秒=" << visible_times[(visible_times.size() * 95 - 1) / 100]
+                    << " 最大毫秒=" << visible_times.back()
+                    << " 排版复用次数=" << wheel.layout_hits_for_testing() << '\n';
+            }
+        }
+
+        if (std::filesystem::exists(shortcut_path)) {
+            smk::windows::clear_shortcut_icon_cache();
+            constexpr UINT icon_ready = WM_APP + 115; // 此测试窗口仅用于接收异步结果。
+            const auto initial = smk::windows::request_shortcut_icon(shortcut_path, 48, window, icon_ready, 1);
+            expect(!initial, "异步冷查询不会等待文件系统");
+            if (initial) DestroyIcon(initial);
+            const auto deadline = GetTickCount64() + 3000;
+            while (smk::windows::shortcut_icon_cache_stats().pending && GetTickCount64() < deadline) pump_for(10);
+            HICON ready = smk::windows::request_shortcut_icon(shortcut_path, 48, window, icon_ready, 1);
+            expect(ready != nullptr, "后台解析完成后可直接取得独立图标");
+            if (ready) DestroyIcon(ready);
+            const auto before = smk::windows::shortcut_icon_cache_stats();
+            for (int i = 0; i < 130; ++i) {
+                auto icon = smk::windows::resolve_shortcut_icon(shortcut_path, 16 + i);
+                if (icon) DestroyIcon(icon);
+            }
+            const auto stats = smk::windows::shortcut_icon_cache_stats();
+            expect(stats.count <= 128 && stats.pixel_bytes <= 16 * 1024 * 1024 && stats.evictions > before.evictions,
+                "图标缓存同时遵守数量和像素上限，并淘汰最近最少使用项");
+            smk::windows::clear_shortcut_icon_cache();
+            expect(smk::windows::shortcut_icon_cache_stats().count == 0, "清理图标缓存后无残留");
+        }
     }
+    expect(smk::windows::shutdown_shortcut_icons(2000), "图标线程可在有限时间内退出");
     DeleteFileW(shortcut_path.c_str());
     smk::windows::diagnostic_shutdown();
     OleUninitialize();
+    if (isolated) { SetThreadDesktop(original); CloseDesktop(isolated); }
     if (!failures) std::cout << "Native wheel window smoke tests passed.\n";
     return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

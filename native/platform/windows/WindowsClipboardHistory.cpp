@@ -46,6 +46,8 @@ WindowsClipboardHistory::WindowsClipboardHistory(smk::core::ClipboardHistory& hi
 WindowsClipboardHistory::~WindowsClipboardHistory() { (void)stop(); }
 
 bool WindowsClipboardHistory::start(HINSTANCE instance, std::size_t limit, bool capture_images) {
+    image_import_generation_ = history_.image_import_generation();
+    clear_generation_ = history_.clear_generation();
     instance_ = instance;
     WNDCLASSEXW wc{sizeof(wc)};
     wc.hInstance = instance;
@@ -112,14 +114,20 @@ LRESULT CALLBACK WindowsClipboardHistory::window_proc(HWND window, UINT message,
         self->window_ = window;
         SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
     }
-    return self ? self->handle_message(message, wparam, lparam) : DefWindowProcW(window, message, wparam, lparam);
+    if (!self) return DefWindowProcW(window, message, wparam, lparam);
+    try { return self->handle_message(message, wparam, lparam); }
+    catch (...) { return 0; } // 导入失败不得越过原生窗口过程。
 }
 
 LRESULT WindowsClipboardHistory::handle_message(UINT message, WPARAM wparam, LPARAM lparam) {
     if (message == kImportMessage) {
         std::unique_ptr<std::vector<smk::core::ClipboardEntry>> entries(
             reinterpret_cast<std::vector<smk::core::ClipboardEntry>*>(lparam));
-        for (auto& entry : *entries) history_.import_backfill(std::move(entry));
+        if (clear_generation_ != history_.clear_generation()) return 0;
+        for (auto& entry : *entries) {
+            if (entry.is_image_content && image_import_generation_ != history_.image_import_generation()) continue;
+            history_.import_backfill(std::move(entry));
+        }
         if (imported_) imported_();
         return 0;
     }
@@ -151,11 +159,11 @@ void WindowsClipboardHistory::load_on_worker(std::stop_token stop_token, std::si
             if (view.Contains(StandardDataFormats::Text())) entry.plain_text = view.GetTextAsync().get().c_str();
             if (view.Contains(StandardDataFormats::Html())) entry.html_text = view.GetHtmlFormatAsync().get().c_str();
             if (view.Contains(StandardDataFormats::Rtf())) entry.rtf_text = view.GetRtfAsync().get().c_str();
-            entry.looks_like_spreadsheet = entry.plain_text.find(L'\t') != std::wstring::npos
-                || entry.plain_text.find(L'\n') != std::wstring::npos
+            entry.looks_like_spreadsheet = entry.plain_text.str().find(L'\t') != std::wstring::npos
+                || entry.plain_text.str().find(L'\n') != std::wstring::npos
                 || contains_table_html(entry.html_text);
             entry.looks_like_single_cell = !entry.plain_text.empty()
-                && entry.plain_text.find_first_of(L"\t\r\n") == std::wstring::npos;
+                && entry.plain_text.str().find_first_of(L"\t\r\n") == std::wstring::npos;
             if (should_import_history_image(entry, capture_images,
                     view.Contains(StandardDataFormats::Bitmap()))) {
                 const auto reference = view.GetBitmapAsync().get();
@@ -168,8 +176,11 @@ void WindowsClipboardHistory::load_on_worker(std::stop_token stop_token, std::si
                         reader.ReadBytes(winrt::array_view<std::uint8_t>(bytes));
                         if (auto image = normalize_png_payload(bytes)) {
                             entry.image_png_bytes = std::make_shared<const std::vector<std::uint8_t>>(std::move(image->png));
-                            entry.preview_image_png_bytes = std::make_shared<const std::vector<std::uint8_t>>(std::move(image->preview_png));
+                            entry.preview_image_png_bytes = image->preview_png == *entry.image_png_bytes
+                                ? entry.image_png_bytes
+                                : std::make_shared<const std::vector<std::uint8_t>>(std::move(image->preview_png));
                             entry.image_hash = image->sha256;
+                            entry.normalized_image = true;
                             entry.image_width = image->width;
                             entry.image_height = image->height;
                             entry.is_image_content = true;
@@ -179,15 +190,15 @@ void WindowsClipboardHistory::load_on_worker(std::stop_token stop_token, std::si
             }
             entry.display_text = entry.is_image_content
                 ? L"[图片]"
-                : entry.plain_text.substr(0, std::min<std::size_t>(entry.plain_text.size(), 80));
+                : entry.plain_text.str().substr(0, std::min<std::size_t>(entry.plain_text.size(), 80));
             if (!entry.plain_text.empty() || !entry.html_text.empty() || !entry.rtf_text.empty()
                 || entry.has_image()) imported.push_back(std::move(entry));
         }
         if (imported.empty() || stop_token.stop_requested()) return;
-        auto* payload = new std::vector<smk::core::ClipboardEntry>(std::move(imported));
+        auto payload = std::make_unique<std::vector<smk::core::ClipboardEntry>>(std::move(imported));
         std::scoped_lock lock(state->mutex);
-        if (!state->window || !PostMessageW(state->window, kImportMessage, 0,
-                reinterpret_cast<LPARAM>(payload))) delete payload;
+        if (state->window && PostMessageW(state->window, kImportMessage, 0,
+                reinterpret_cast<LPARAM>(payload.get()))) (void)payload.release();
     } catch (...) {
         // Clipboard history is an optional enhancement. Runtime clipboard
         // listening remains active when WinRT is unavailable or restricted.

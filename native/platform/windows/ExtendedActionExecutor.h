@@ -20,6 +20,9 @@
 
 namespace smk::windows {
 
+// 按解析后的目标程序判断浏览器，设置与实际启动共用此规则。
+[[nodiscard]] bool is_browser(const std::wstring& path);
+
 struct ShortcutLaunchInfo {
     std::wstring target_path; // 快捷方式指向的目标路径。
     std::wstring arguments; // 原快捷方式中的启动参数。

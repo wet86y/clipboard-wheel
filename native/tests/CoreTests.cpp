@@ -293,6 +293,31 @@ void layout_tests() {
         L"abcdefghijklmnopqrstuvwxyz", {30.0}, 12.0);
     expect(!ellipsis.lines.empty() && ellipsis.lines.front().back() == L'\u2026',
         "preview text adds an ellipsis when the final line overflows");
+    const std::vector<double> widths{55.0, 70.0, 42.0};
+    for (std::size_t count : {10'000U, 100'000U, 1'000'000U}) {
+        const std::wstring source = std::wstring(count, L' ') + L"中文\r\nA\tB" + std::wstring(count, L'X');
+        const auto started = std::chrono::steady_clock::now();
+        const auto prefix = smk::core::normalize_preview_for_layout(source, L"", widths, 12.0);
+        const auto elapsed = std::chrono::steady_clock::now() - started;
+        std::cout << "preview_leading_spaces=" << count << " elapsed_us="
+            << std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count() << '\n';
+        expect(prefix.starts_with(L"中文\nA    B") && prefix.size() < 50,
+            "前导空白只扫描一次，按扇区容量限制预览临时文本");
+        const auto reference = smk::core::wrap_preview_text_centered(
+            smk::core::normalize_preview_text(source, L""), widths, 12.0);
+        const auto limited = smk::core::wrap_preview_text_centered(prefix, widths, 12.0);
+        expect(reference.first_slot == limited.first_slot && reference.lines == limited.lines,
+            "按布局生成的预览保留换行、制表符和溢出省略号");
+    }
+    for (const auto& source : {std::wstring(1200, L'\t'), std::wstring(L"中\r\n\r\n\t文"),
+            L"first" + std::wstring(5000, L' ') + L"last"}) {
+        const auto reference = smk::core::wrap_preview_text_centered(
+            smk::core::normalize_preview_text(source, L"回退"), widths, 12.0);
+        const auto limited = smk::core::wrap_preview_text_centered(
+            smk::core::normalize_preview_for_layout(source, L"回退", widths, 12.0), widths, 12.0);
+        expect(reference.first_slot == limited.first_slot && reference.lines == limited.lines,
+            "长空白段、换行组合及全空白回退与完整文本排版一致");
+    }
     const std::vector<smk::core::TextLineSlot> image_slots{
         {{100.0, 80.0}, 90.0}, {{100.0, 95.0}, 110.0}, {{100.0, 110.0}, 90.0},
     };
@@ -327,6 +352,52 @@ void animation_tests() {
 }
 
 void history_tests() {
+    smk::core::ClipboardHistory large(8);
+    smk::core::ClipboardEntry sheet;
+    sheet.id = L"sheet";
+    sheet.plain_text = std::wstring(1'000'000, L'值');
+    sheet.tsv_text = sheet.plain_text;
+    sheet.html_text = std::wstring(1'000'000, L'H');
+    sheet.rtf_text = std::wstring(1'000'000, L'R');
+    sheet.csv_text = std::wstring(1'000'000, L'C');
+    large.add_or_promote(sheet);
+    auto shared = smk::core::build_wheel_slots(large.snapshot_for_wheel(8), 8, false);
+    const auto& copy = *shared[0].entry;
+    expect(copy.plain_text.storage() == sheet.plain_text.storage()
+        && copy.html_text.storage() == sheet.html_text.storage()
+        && copy.rtf_text.storage() == sheet.rtf_text.storage()
+        && copy.csv_text.storage() == sheet.csv_text.storage()
+        && copy.tsv_text.storage() == sheet.plain_text.storage()
+        && smk::core::paste_plain_text(copy, false).storage() == sheet.plain_text.storage()
+        && large.payload_bytes() == 4'000'000 * sizeof(wchar_t), "轮盘、历史与原文粘贴共享大表格，载荷不重复计费");
+    const auto snapshot_start = std::chrono::steady_clock::now();
+    for (int index = 0; index < 1000; ++index) {
+        auto slots = smk::core::build_wheel_slots(large.snapshot_for_wheel(8), 8, true);
+        expect(slots.front().entry->html_text.storage() == sheet.html_text.storage(),
+            "多次构造槽位不会深拷贝大表格");
+    }
+    std::cout << "table_snapshots=1000 payload_bytes=" << large.payload_bytes() << " elapsed_us="
+        << std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - snapshot_start).count() << '\n';
+    sheet.plain_text = L"changed";
+    expect(copy.plain_text.size() == 1'000'000, "替换草稿不改变原始快照");
+    large.toggle_lock(L"sheet");
+    for (int index = 0; index < 7; ++index) {
+        smk::core::ClipboardEntry object;
+        object.id = std::to_wstring(index);
+        auto payload = std::make_shared<smk::core::ClipboardNativePayload>();
+        payload->sha256 = object.id;
+        payload->formats.emplace_back();
+        payload->total_bytes = 48ULL * 1024 * 1024; // 合成统计值，避免测试实际分配数百兆内存。
+        object.native_image_payload = std::move(payload);
+        large.add_or_promote(std::move(object));
+    }
+    expect(large.over_soft_budget() && large.entries().size() == 8 && large.entries().front().is_locked,
+        "软预算不会删减八条完整历史或移动锁定项");
+    large.clear();
+    expect(!large.over_soft_budget() && !large.payload_bytes() && copy.plain_text.size() == 1'000'000,
+        "清空历史不破坏在用的快照");
+
     smk::core::ClipboardHistory history(3);
     history.add_or_promote(entry(L"a", L"A"));
     history.add_or_promote(entry(L"b", L"B"));

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace smk::core {
@@ -69,7 +70,11 @@ struct ImagePreviewLayout {
     double inner_radius, double outer_radius, double sweep_degrees,
     double visual_scale = 0.9) noexcept;
 [[nodiscard]] std::wstring normalize_preview_text(
-    const std::wstring& plain_text, const std::wstring& display_text);
+    std::wstring_view plain_text, std::wstring_view display_text);
+// 仅转换能进入轮盘行框的前缀及判断省略号所需的后续字符。
+[[nodiscard]] std::wstring normalize_preview_for_layout(
+    std::wstring_view plain_text, std::wstring_view display_text,
+    const std::vector<double>& widths, double font_size);
 [[nodiscard]] WrappedPreviewText wrap_preview_text_centered(
     const std::wstring& text, const std::vector<double>& widths, double font_size);
 [[nodiscard]] ImagePreviewLayout compute_sector_image_layout(

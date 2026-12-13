@@ -51,6 +51,8 @@ private:
     static void load_on_worker(std::stop_token stop_token, std::size_t limit,
         bool capture_images, const std::shared_ptr<WorkerState>& state);
 
+    std::uint64_t clear_generation_ = 0; // 导入发起时的历史清空代次。
+    std::uint64_t image_import_generation_ = 0; // 起始图片导入代次。
     HINSTANCE instance_ = nullptr;
     HWND window_ = nullptr;
     smk::core::ClipboardHistory& history_;

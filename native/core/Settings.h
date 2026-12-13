@@ -44,6 +44,19 @@ struct WheelSettings {
     ExtendedWheelSettings extended_wheel{};
 };
 
+// 轮盘外观临时预览。只传三个数值，不携带未保存的绑定、剪贴板或权限开关。
+struct WheelAppearance {
+    double radius; // 外圈半径，逻辑像素。
+    double inner_dead_zone_radius; // 中心死区半径，逻辑像素。
+    double opacity; // 轮盘不透明度。
+
+    void apply_to(WheelSettings& wheel) const noexcept {
+        wheel.radius = radius;
+        wheel.inner_dead_zone_radius = inner_dead_zone_radius;
+        wheel.opacity = opacity;
+    }
+};
+
 struct ThemeSettings {
     std::wstring background_color = L"#202020";
     std::wstring sector_color = L"#2D2D2D";

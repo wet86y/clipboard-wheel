@@ -54,7 +54,7 @@ BasicPageLayout make_basic_page_layout(double width) noexcept {
     return result;
 }
 
-WheelPageLayout make_wheel_page_layout(double width, double viewport_height) noexcept {
+WheelPageLayout make_wheel_page_layout(double width, double viewport_height, bool application) noexcept {
     width = std::max(600.0, width);
     (void)viewport_height;
     WheelPageLayout result{};
@@ -70,7 +70,8 @@ WheelPageLayout make_wheel_page_layout(double width, double viewport_height) noe
     result.preview = {(width - preview_size) / 2.0, 116.0, preview_size, preview_size};
 
     const double editor_y = result.preview_card.bottom() + 12.0;
-    result.editor_card = {0.0, editor_y, width, 206.0};
+    result.application = application;
+    result.editor_card = {0.0, editor_y, width, application ? 264.0 : 166.0};
     result.slot_mode = {28.0, editor_y + 48.0, 180.0, 40.0};
     result.slot_name = {224.0, editor_y + 48.0, std::max(220.0, width - 252.0), 40.0};
     result.slot_action = {28.0, editor_y + 100.0, 180.0, 42.0};

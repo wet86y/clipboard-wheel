@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-set(SMK_VERSION "2.2.1")
+set(SMK_VERSION "2.2.2")
 project(SuperMiddleKeyNative VERSION ${SMK_VERSION} LANGUAGES CXX RC)
 
 if(NOT WIN32)
@@ -100,6 +100,7 @@ target_link_libraries(super_middle_key_windows
 add_library(super_middle_key_ui STATIC
     ui/SettingsVisualLayout.cpp
     ui/SettingsWindow.cpp
+    ui/SettingsAccessibility.cpp
     ui/WheelWindow.cpp
 )
 target_include_directories(super_middle_key_ui PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -145,6 +146,11 @@ if(BUILD_TESTING)
     target_compile_options(super_middle_key_native_tests PRIVATE /W4 /permissive- /utf-8 /EHsc)
     target_link_libraries(super_middle_key_native_tests PRIVATE super_middle_key_diagnostics super_middle_key_core super_middle_key_updater)
     add_test(NAME native_core COMMAND super_middle_key_native_tests)
+
+    add_executable(super_middle_key_update_coordinator_tests tests/UpdateCoordinatorTests.cpp)
+    target_compile_options(super_middle_key_update_coordinator_tests PRIVATE /utf-8 /W4 /permissive- /EHsc)
+    target_link_libraries(super_middle_key_update_coordinator_tests PRIVATE super_middle_key_diagnostics super_middle_key_core super_middle_key_updater)
+    add_test(NAME native_update_coordinator COMMAND super_middle_key_update_coordinator_tests)
 
     add_executable(super_middle_key_native_windows_tests
         tests/WindowsClipboardTests.cpp
@@ -209,6 +215,13 @@ if(BUILD_TESTING)
     target_compile_options(super_middle_key_native_settings_tests PRIVATE /W4 /permissive- /utf-8 /EHsc)
     target_link_libraries(super_middle_key_native_settings_tests PRIVATE super_middle_key_diagnostics super_middle_key_ui ole32 user32)
     add_test(NAME native_settings_window COMMAND super_middle_key_native_settings_tests)
+    foreach(suite IN ITEMS Canvas Interaction)
+        set(target "super_middle_key_settings_${suite}_tests")
+        add_executable(${target} tests/Settings${suite}Tests.cpp)
+        target_compile_options(${target} PRIVATE /W4 /permissive- /utf-8 /EHsc)
+        target_link_libraries(${target} PRIVATE super_middle_key_diagnostics super_middle_key_ui ole32 user32 psapi)
+        add_test(NAME native_settings_${suite} COMMAND ${target})
+    endforeach()
 
     add_executable(super_middle_key_native_settings_store_tests
         tests/SettingsStoreTests.cpp

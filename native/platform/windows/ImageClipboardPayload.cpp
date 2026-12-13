@@ -12,6 +12,8 @@
 #include <cstring>
 #include <cwchar>
 #include <limits>
+#include <memory>
+#include <chrono>
 #include <new>
 
 namespace smk::windows {
@@ -19,6 +21,42 @@ namespace {
 using Microsoft::WRL::ComPtr;
 constexpr DWORD kBiAlphaBitfields = 6;
 constexpr HRESULT kImageByteBudgetExceeded = HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE);
+
+// 仅串行化完整图片转换。实时取数和回放排在系统历史补入之前，避免在锁中调用外部取数接口。
+SRWLOCK conversion_lock = SRWLOCK_INIT; // 仅保护许可状态。
+CONDITION_VARIABLE conversion_ready = CONDITION_VARIABLE_INIT; // 释放转换许可后唤醒等待者。
+bool conversion_active = false; // 是否有正在执行的完整转换。
+unsigned realtime_waiters = 0; // 待转换的实时请求数量。
+struct ImageConversion final {
+    explicit ImageConversion(bool realtime) noexcept {
+        AcquireSRWLockExclusive(&conversion_lock);
+        if (realtime) ++realtime_waiters;
+        while (conversion_active || (!realtime && realtime_waiters))
+            SleepConditionVariableSRW(&conversion_ready, &conversion_lock, INFINITE, 0);
+        if (realtime) --realtime_waiters;
+        conversion_active = true;
+        ReleaseSRWLockExclusive(&conversion_lock);
+    }
+    ~ImageConversion() {
+        AcquireSRWLockExclusive(&conversion_lock);
+        conversion_active = false;
+        ReleaseSRWLockExclusive(&conversion_lock);
+        WakeAllConditionVariable(&conversion_ready);
+    }
+    ImageConversion(const ImageConversion&) = delete;
+    ImageConversion& operator=(const ImageConversion&) = delete;
+};
+
+#if defined(SMK_DIAGNOSTICS)
+// 只记录耗时、临时字节数与固定阶段名，不记录内容。
+using ImageClock = std::chrono::steady_clock;
+void image_timing(const wchar_t* stage, ImageClock::time_point start, std::size_t bytes) noexcept {
+    wchar_t detail[160]{};
+    const double elapsed = std::chrono::duration<double, std::milli>(ImageClock::now() - start).count();
+    if (std::swprintf(detail, std::size(detail), L"stage=%ls elapsed_ms=%.3f temporary_bytes=%zu",
+            stage, elapsed, bytes) > 0) SMK_DIAGNOSTIC_EVENT("clipboard.image_timing", detail);
+}
+#endif
 
 HRESULT wic_factory(ComPtr<IWICImagingFactory>& factory) {
     const HRESULT newer = CoCreateInstance(CLSID_WICImagingFactory2, nullptr, CLSCTX_INPROC_SERVER,
@@ -74,11 +112,15 @@ std::wstring hash_bytes(const std::vector<std::uint8_t>& bytes) {
         || BCryptGetProperty(algorithm, BCRYPT_HASH_LENGTH, reinterpret_cast<PUCHAR>(&hash_size), sizeof(hash_size), &transferred, 0) < 0) {
         if (algorithm) BCryptCloseAlgorithmProvider(algorithm, 0); return {};
     }
+    struct ProviderGuard {
+        BCRYPT_ALG_HANDLE handle;
+        ~ProviderGuard() { BCryptCloseAlgorithmProvider(handle, 0); }
+    } provider{algorithm};
     std::vector<std::uint8_t> object(object_size), digest(hash_size);
     const bool ok = BCryptCreateHash(algorithm, &hash, object.data(), object_size, nullptr, 0, 0) >= 0
         && BCryptHashData(hash, const_cast<PUCHAR>(bytes.data()), static_cast<ULONG>(bytes.size()), 0) >= 0
         && BCryptFinishHash(hash, digest.data(), hash_size, 0) >= 0;
-    if (hash) BCryptDestroyHash(hash); BCryptCloseAlgorithmProvider(algorithm, 0);
+    if (hash) BCryptDestroyHash(hash);
     if (!ok) return {};
     constexpr wchar_t digits[] = L"0123456789ABCDEF"; std::wstring result; result.reserve(digest.size() * 2);
     for (auto value : digest) { result.push_back(digits[value >> 4]); result.push_back(digits[value & 15]); }
@@ -309,23 +351,38 @@ HRESULT encode_png(const std::vector<std::uint8_t>& pixels, UINT width, UINT hei
 }
 
 std::optional<ImageClipboardPayload> make_payload(UINT width, UINT height, std::vector<std::uint8_t> pixels,
-    HRESULT& status, CLIPFORMAT format = 0) {
+    HRESULT& status, CLIPFORMAT format = 0, std::stop_token cancellation = {}) {
     status = WINCODEC_ERR_IMAGESIZEOUTOFRANGE;
     if (!valid_dimensions(width, height)) return std::nullopt;
     status = WINCODEC_ERR_BADIMAGE;
     if (pixels.size() != static_cast<std::size_t>(width) * height * 4) return std::nullopt;
+    if (cancellation.stop_requested()) return std::nullopt;
+#if defined(SMK_DIAGNOSTICS)
+    const auto encode_start = ImageClock::now();
+#endif
     repair_zero_alpha(pixels);
     ImageClipboardPayload result;
     result.width = width;
     result.height = height;
     status = encode_png(pixels, width, height, width, height, result.png);
-    if (FAILED(status)) return std::nullopt;
+    if (FAILED(status) || cancellation.stop_requested()) return std::nullopt;
     const double scale = std::min(1.0, static_cast<double>(ImageClipboardPayload::kPreviewMaxEdge) / std::max(width, height));
     const UINT preview_width = std::max(1U, static_cast<UINT>(std::lround(width * scale)));
     const UINT preview_height = std::max(1U, static_cast<UINT>(std::lround(height * scale)));
-    const HRESULT preview_status = encode_png(pixels, width, height, preview_width, preview_height, result.preview_png);
+    HRESULT preview_status = S_OK;
+    if (preview_width == width && preview_height == height) result.preview_png = result.png;
+    else preview_status = encode_png(pixels, width, height, preview_width, preview_height, result.preview_png);
     if (FAILED(preview_status)) log_image_read_failure(L"encode_preview", format, preview_status);
-    result.sha256 = hash_bytes(result.png); return result;
+#if defined(SMK_DIAGNOSTICS)
+    image_timing(L"encode", encode_start, pixels.size() + result.png.size() + result.preview_png.size());
+    const auto hash_start = ImageClock::now();
+#endif
+    if (cancellation.stop_requested()) return std::nullopt;
+    result.sha256 = hash_bytes(result.png);
+#if defined(SMK_DIAGNOSTICS)
+    image_timing(L"digest", hash_start, result.png.size());
+#endif
+    return result;
 }
 
 HGLOBAL copy_global(const void* data, std::size_t size) {
@@ -334,28 +391,35 @@ HGLOBAL copy_global(const void* data, std::size_t size) {
     std::memcpy(target, data, size); GlobalUnlock(global); return global;
 }
 
-std::vector<std::uint8_t> make_dib(const ImageClipboardPayload& payload, bool v5) {
+HGLOBAL make_dib(const std::vector<std::uint8_t>& png, bool v5) {
+    const ImageConversion conversion(true);
     UINT width = 0, height = 0; std::vector<std::uint8_t> pixels;
-    if (FAILED(decode_encoded(payload.png, width, height, pixels))) return {};
+    if (FAILED(decode_encoded(png, width, height, pixels))) return {};
     const std::size_t header_size = v5 ? sizeof(BITMAPV5HEADER) : sizeof(BITMAPINFOHEADER);
-    std::vector<std::uint8_t> result(header_size + pixels.size());
+    // 直接填充交给目标的介质，避免再分配一个完整位图副本。
+    auto memory = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, header_size + pixels.size());
+    if (!memory) return nullptr;
+    auto* target = static_cast<std::uint8_t*>(GlobalLock(memory));
+    if (!target) { GlobalFree(memory); return nullptr; }
+    const LockedGlobal locked{memory};
     if (v5) {
-        auto* header = reinterpret_cast<BITMAPV5HEADER*>(result.data()); header->bV5Size = sizeof(*header);
+        auto* header = reinterpret_cast<BITMAPV5HEADER*>(target); header->bV5Size = sizeof(*header);
         header->bV5Width = static_cast<LONG>(width); header->bV5Height = -static_cast<LONG>(height); header->bV5Planes = 1;
         header->bV5BitCount = 32; header->bV5Compression = BI_BITFIELDS; header->bV5RedMask = 0x00FF0000;
         header->bV5GreenMask = 0x0000FF00; header->bV5BlueMask = 0x000000FF; header->bV5AlphaMask = 0xFF000000;
         header->bV5CSType = LCS_sRGB; header->bV5SizeImage = static_cast<DWORD>(pixels.size());
     } else {
-        auto* header = reinterpret_cast<BITMAPINFOHEADER*>(result.data()); header->biSize = sizeof(*header);
+        auto* header = reinterpret_cast<BITMAPINFOHEADER*>(target); header->biSize = sizeof(*header);
         header->biWidth = static_cast<LONG>(width); header->biHeight = -static_cast<LONG>(height); header->biPlanes = 1;
         header->biBitCount = 32; header->biCompression = BI_RGB; header->biSizeImage = static_cast<DWORD>(pixels.size());
     }
-    std::memcpy(result.data() + header_size, pixels.data(), pixels.size()); return result;
+    std::memcpy(target + header_size, pixels.data(), pixels.size()); return memory;
 }
 
-HBITMAP make_bitmap(const ImageClipboardPayload& payload) {
+HBITMAP make_bitmap(const std::vector<std::uint8_t>& png) {
+    const ImageConversion conversion(true);
     UINT width = 0, height = 0; std::vector<std::uint8_t> pixels;
-    if (FAILED(decode_encoded(payload.png, width, height, pixels))) return nullptr;
+    if (FAILED(decode_encoded(png, width, height, pixels))) return nullptr;
     BITMAPV5HEADER header{}; header.bV5Size = sizeof(header); header.bV5Width = static_cast<LONG>(width);
     header.bV5Height = -static_cast<LONG>(height); header.bV5Planes = 1; header.bV5BitCount = 32; header.bV5Compression = BI_RGB;
     void* target = nullptr; HDC dc = GetDC(nullptr); HBITMAP bitmap = CreateDIBSection(dc,
@@ -380,16 +444,17 @@ public:
     }
     HRESULT STDMETHODCALLTYPE Skip(ULONG count) override { position_ = std::min(formats_.size(), position_ + count); return position_ < formats_.size() ? S_OK : S_FALSE; }
     HRESULT STDMETHODCALLTYPE Reset() override { position_ = 0; return S_OK; }
-    HRESULT STDMETHODCALLTYPE Clone(IEnumFORMATETC** result) override {
+    HRESULT STDMETHODCALLTYPE Clone(IEnumFORMATETC** result) override try {
         if (!result) return E_POINTER; auto* clone = new FormatEnumerator(formats_); clone->position_ = position_; *result = clone; return S_OK;
-    }
+    } catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
+      catch (...) { return E_FAIL; }
 private:
     std::atomic<ULONG> references_{1}; std::vector<FORMATETC> formats_; std::size_t position_ = 0;
 };
 
 class ImageDataObject final : public IDataObject {
 public:
-    explicit ImageDataObject(ImageClipboardPayload payload) : payload_(std::move(payload)) {
+    explicit ImageDataObject(std::shared_ptr<const std::vector<std::uint8_t>> png) : png_(std::move(png)) {
         history_ = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(L"CanIncludeInClipboardHistory"));
         formats_ = {{CF_DIBV5, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL}, {CF_DIB, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL},
             {CF_BITMAP, nullptr, DVASPECT_CONTENT, -1, TYMED_GDI}, {history_, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL}};
@@ -400,16 +465,17 @@ public:
     }
     ULONG STDMETHODCALLTYPE AddRef() override { return ++references_; }
     ULONG STDMETHODCALLTYPE Release() override { const ULONG value = --references_; if (!value) delete this; return value; }
-    HRESULT STDMETHODCALLTYPE GetData(FORMATETC* request, STGMEDIUM* medium) override {
+    HRESULT STDMETHODCALLTYPE GetData(FORMATETC* request, STGMEDIUM* medium) override try {
         if (!request || !medium) return E_POINTER; std::memset(medium, 0, sizeof(*medium));
         if (FAILED(QueryGetData(request))) return DV_E_FORMATETC;
         if (request->cfFormat == CF_DIBV5 || request->cfFormat == CF_DIB) {
-            const auto bytes = make_dib(payload_, request->cfFormat == CF_DIBV5); medium->tymed = TYMED_HGLOBAL;
-            medium->hGlobal = copy_global(bytes.data(), bytes.size());
-        } else if (request->cfFormat == CF_BITMAP) { medium->tymed = TYMED_GDI; medium->hBitmap = make_bitmap(payload_); }
+            medium->tymed = TYMED_HGLOBAL;
+            medium->hGlobal = make_dib(*png_, request->cfFormat == CF_DIBV5);
+        } else if (request->cfFormat == CF_BITMAP) { medium->tymed = TYMED_GDI; medium->hBitmap = make_bitmap(*png_); }
         else { const BOOL include = FALSE; medium->tymed = TYMED_HGLOBAL; medium->hGlobal = copy_global(&include, sizeof(include)); }
         return (medium->tymed == TYMED_GDI ? medium->hBitmap != nullptr : medium->hGlobal != nullptr) ? S_OK : E_OUTOFMEMORY;
-    }
+    } catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
+      catch (...) { return E_FAIL; }
     HRESULT STDMETHODCALLTYPE GetDataHere(FORMATETC*, STGMEDIUM*) override { return DATA_E_FORMATETC; }
     HRESULT STDMETHODCALLTYPE QueryGetData(FORMATETC* request) override {
         if (!request || request->dwAspect != DVASPECT_CONTENT) return DV_E_DVASPECT;
@@ -418,18 +484,21 @@ public:
     }
     HRESULT STDMETHODCALLTYPE GetCanonicalFormatEtc(FORMATETC*, FORMATETC* output) override { if (output) output->ptd = nullptr; return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE SetData(FORMATETC*, STGMEDIUM*, BOOL) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE EnumFormatEtc(DWORD direction, IEnumFORMATETC** result) override {
+    HRESULT STDMETHODCALLTYPE EnumFormatEtc(DWORD direction, IEnumFORMATETC** result) override try {
         if (!result) return E_POINTER; if (direction != DATADIR_GET) return E_NOTIMPL; *result = new FormatEnumerator(formats_); return S_OK;
-    }
+    } catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
+      catch (...) { return E_FAIL; }
     HRESULT STDMETHODCALLTYPE DAdvise(FORMATETC*, DWORD, IAdviseSink*, DWORD*) override { return OLE_E_ADVISENOTSUPPORTED; }
     HRESULT STDMETHODCALLTYPE DUnadvise(DWORD) override { return OLE_E_ADVISENOTSUPPORTED; }
     HRESULT STDMETHODCALLTYPE EnumDAdvise(IEnumSTATDATA**) override { return OLE_E_ADVISENOTSUPPORTED; }
 private:
-    std::atomic<ULONG> references_{1}; ImageClipboardPayload payload_; CLIPFORMAT history_{};
+    std::atomic<ULONG> references_{1};
+    std::shared_ptr<const std::vector<std::uint8_t>> png_; // 延迟生成目标位图时复用已校验的原图。
+    CLIPFORMAT history_{};
     std::vector<FORMATETC> formats_;
 };
 
-HGLOBAL make_encoded_text(const std::wstring& text, UINT code_page) {
+HGLOBAL make_encoded_text(std::wstring_view text, UINT code_page) {
     const int count = WideCharToMultiByte(code_page, 0, text.data(), static_cast<int>(text.size()),
         nullptr, 0, nullptr, nullptr);
     if (count < 0) return nullptr;
@@ -442,7 +511,7 @@ HGLOBAL make_encoded_text(const std::wstring& text, UINT code_page) {
 class TextDataObject final : public IDataObject {
 public:
     TextDataObject(smk::core::ClipboardEntry entry, smk::core::PasteMode mode,
-        std::optional<std::wstring> plain_text_override)
+        std::optional<smk::core::ClipboardText> plain_text_override)
         : entry_(std::move(entry)), mode_(mode), plain_text_override_(std::move(plain_text_override)) {
         html_ = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(L"HTML Format"));
         rtf_ = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(L"Rich Text Format"));
@@ -464,7 +533,7 @@ public:
     }
     ULONG STDMETHODCALLTYPE AddRef() override { return ++references_; }
     ULONG STDMETHODCALLTYPE Release() override { const ULONG value = --references_; if (!value) delete this; return value; }
-    HRESULT STDMETHODCALLTYPE GetData(FORMATETC* request, STGMEDIUM* medium) override {
+    HRESULT STDMETHODCALLTYPE GetData(FORMATETC* request, STGMEDIUM* medium) override try {
         if (!request || !medium) return E_POINTER; std::memset(medium, 0, sizeof(*medium));
         if (FAILED(QueryGetData(request))) return DV_E_FORMATETC;
         medium->tymed = TYMED_HGLOBAL;
@@ -486,7 +555,8 @@ public:
             medium->hGlobal = copy_global(&include, sizeof(include));
         }
         return medium->hGlobal ? S_OK : E_OUTOFMEMORY;
-    }
+    } catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
+      catch (...) { return E_FAIL; }
     HRESULT STDMETHODCALLTYPE GetDataHere(FORMATETC*, STGMEDIUM*) override { return DATA_E_FORMATETC; }
     HRESULT STDMETHODCALLTYPE QueryGetData(FORMATETC* request) override {
         if (!request || request->dwAspect != DVASPECT_CONTENT) return DV_E_DVASPECT;
@@ -495,10 +565,11 @@ public:
     }
     HRESULT STDMETHODCALLTYPE GetCanonicalFormatEtc(FORMATETC*, FORMATETC* output) override { if (output) output->ptd = nullptr; return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE SetData(FORMATETC*, STGMEDIUM*, BOOL) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE EnumFormatEtc(DWORD direction, IEnumFORMATETC** result) override {
+    HRESULT STDMETHODCALLTYPE EnumFormatEtc(DWORD direction, IEnumFORMATETC** result) override try {
         if (!result) return E_POINTER; if (direction != DATADIR_GET) return E_NOTIMPL;
         *result = new FormatEnumerator(formats_); return S_OK;
-    }
+    } catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
+      catch (...) { return E_FAIL; }
     HRESULT STDMETHODCALLTYPE DAdvise(FORMATETC*, DWORD, IAdviseSink*, DWORD*) override { return OLE_E_ADVISENOTSUPPORTED; }
     HRESULT STDMETHODCALLTYPE DUnadvise(DWORD) override { return OLE_E_ADVISENOTSUPPORTED; }
     HRESULT STDMETHODCALLTYPE EnumDAdvise(IEnumSTATDATA**) override { return OLE_E_ADVISENOTSUPPORTED; }
@@ -506,13 +577,14 @@ private:
     std::atomic<ULONG> references_{1};
     smk::core::ClipboardEntry entry_;
     smk::core::PasteMode mode_;
-    std::optional<std::wstring> plain_text_override_;
+    std::optional<smk::core::ClipboardText> plain_text_override_;
     CLIPFORMAT html_{}, rtf_{}, csv_{}, history_{};
     std::vector<FORMATETC> formats_;
 };
 }
 
 std::optional<ImageClipboardPayload> normalize_png_payload(const std::vector<std::uint8_t>& png) {
+    const ImageConversion conversion(false);
     UINT width = 0, height = 0;
     std::vector<std::uint8_t> pixels;
     HRESULT status = decode_encoded(png, width, height, pixels);
@@ -521,6 +593,7 @@ std::optional<ImageClipboardPayload> normalize_png_payload(const std::vector<std
 
 std::optional<ImageClipboardPayload> normalize_bgra_payload(
     UINT width, UINT height, const std::vector<std::uint8_t>& pixels) {
+    const ImageConversion conversion(false);
     HRESULT status = S_OK;
     return make_payload(width, height, pixels, status);
 }
@@ -556,7 +629,8 @@ bool is_retryable_clipboard_error(HRESULT result) noexcept {
     }
 }
 
-std::optional<ImageClipboardPayload> read_image_payload(IDataObject* data, ImageReadDiagnostics* diagnostics) {
+std::optional<ImageClipboardPayload> read_image_payload(IDataObject* data, ImageReadDiagnostics* diagnostics,
+    std::stop_token cancellation) {
     ImageReadDiagnostics local_diagnostics;
     auto& outcome = diagnostics ? *diagnostics : local_diagnostics;
     outcome = {};
@@ -571,6 +645,10 @@ std::optional<ImageClipboardPayload> read_image_payload(IDataObject* data, Image
         log_image_read_failure(stage, format, result);
     };
     const auto read_format = [&](FORMATETC format) -> std::optional<ImageClipboardPayload> {
+        if (cancellation.stop_requested()) return std::nullopt;
+#if defined(SMK_DIAGNOSTICS)
+        const auto read_start = ImageClock::now();
+#endif
         const wchar_t* stage = L"get_data";
         try {
             const bool bitmap = format.cfFormat == CF_BITMAP;
@@ -603,24 +681,50 @@ std::optional<ImageClipboardPayload> read_image_payload(IDataObject* data, Image
                 }
                 medium.acquired = true;
                 outcome.image_format_available = true;
+                if (cancellation.stop_requested()) return std::nullopt;
                 stage = bitmap ? L"decode_bitmap" : L"read_medium";
                 if (bitmap) {
+#if defined(SMK_DIAGNOSTICS)
+                    image_timing(L"read", read_start, 0);
+#endif
+                    const ImageConversion conversion(true);
+                    if (cancellation.stop_requested()) return std::nullopt;
+#if defined(SMK_DIAGNOSTICS)
+                    const auto decode_start = ImageClock::now();
+#endif
                     result = medium.value.tymed == TYMED_GDI
                         ? decode_bitmap(medium.value.hBitmap, width, height, pixels) : DV_E_TYMED;
+#if defined(SMK_DIAGNOSTICS)
+                    image_timing(L"decode", decode_start, pixels.size());
+#endif
                 } else if (dib) {
                     result = medium.value.tymed == TYMED_HGLOBAL
                         ? global_bytes(medium.value.hGlobal, bytes, kMaximumDibBytes) : DV_E_TYMED;
                 } else {
                     result = medium_bytes(medium.value, bytes);
                 }
-            }
-            if (SUCCEEDED(result) && !bitmap) {
+            } // 归还外部介质前必须让出转换许可，避免重入取数阻塞自身。
+            if (cancellation.stop_requested()) return std::nullopt;
+#if defined(SMK_DIAGNOSTICS)
+            if (!bitmap) image_timing(L"read", read_start, bytes.size());
+#endif
+            if (FAILED(result)) { record_failure(stage, format.cfFormat, result); return std::nullopt; }
+            const ImageConversion conversion(true);
+            if (cancellation.stop_requested()) return std::nullopt;
+            if (!bitmap) {
+#if defined(SMK_DIAGNOSTICS)
+                const auto decode_start = ImageClock::now();
+#endif
                 stage = dib ? L"decode_dib" : L"decode_encoded";
                 result = dib ? decode_dib(bytes, width, height, pixels) : decode_encoded(bytes, width, height, pixels);
+#if defined(SMK_DIAGNOSTICS)
+                image_timing(L"decode", decode_start, bytes.size() + pixels.size());
+#endif
             }
             if (SUCCEEDED(result)) {
+                std::vector<std::uint8_t>().swap(bytes); // 编码前释放已解码的输入副本。
                 stage = L"encode_png";
-                if (auto payload = make_payload(width, height, std::move(pixels), result, format.cfFormat)) {
+                if (auto payload = make_payload(width, height, std::move(pixels), result, format.cfFormat, cancellation)) {
                     return payload;
                 }
             }
@@ -651,16 +755,24 @@ std::optional<ImageClipboardPayload> read_image_payload(IDataObject* data, Image
 }
 
 ComPtr<IDataObject> create_image_data_object(const ImageClipboardPayload& payload) {
-    ComPtr<IDataObject> result; if (payload.valid()) result.Attach(new ImageDataObject(payload)); return result;
+    ComPtr<IDataObject> result; if (payload.valid()) result.Attach(new ImageDataObject(std::make_shared<const std::vector<std::uint8_t>>(payload.png))); return result;
 }
 
 ComPtr<IDataObject> create_clipboard_data_object(
     const smk::core::ClipboardEntry& entry, smk::core::PasteMode mode,
-    std::optional<std::wstring> plain_text_override) {
+    std::optional<smk::core::ClipboardText> plain_text_override) {
     if (entry.is_image_content && entry.has_image()) {
-        const auto payload = normalize_png_payload(entry.image_bytes());
-        if (!payload) return {};
-        auto fallback = create_image_data_object(*payload);
+        ComPtr<IDataObject> fallback;
+        if (entry.normalized_image && valid_dimensions(entry.image_width, entry.image_height)
+            && entry.image_bytes().size() <= ImageClipboardPayload::kMaxEncodedBytes) {
+            fallback.Attach(new ImageDataObject(entry.image_png_bytes));
+        } else {
+            // 旧入口或外部构造的数据仍经过原有校验。
+            auto payload = normalize_png_payload(entry.image_bytes());
+            if (!payload) return {};
+            fallback.Attach(new ImageDataObject(
+                std::make_shared<const std::vector<std::uint8_t>>(std::move(payload->png))));
+        }
         return entry.has_native_image_payload()
             ? create_native_image_data_object(entry.native_image_payload, fallback.Get())
             : fallback;

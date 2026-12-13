@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <stop_token>
 #include <vector>
 
 namespace smk::windows {
@@ -36,13 +37,14 @@ struct ImageReadDiagnostics {
 
 [[nodiscard]] bool is_retryable_clipboard_error(HRESULT result) noexcept;
 [[nodiscard]] std::optional<ImageClipboardPayload> read_image_payload(
-    IDataObject* data, ImageReadDiagnostics* diagnostics = nullptr);
+    IDataObject* data, ImageReadDiagnostics* diagnostics = nullptr,
+    std::stop_token cancellation = {});
 [[nodiscard]] std::optional<ImageClipboardPayload> normalize_png_payload(const std::vector<std::uint8_t>& png);
 [[nodiscard]] std::optional<ImageClipboardPayload> normalize_bgra_payload(
     UINT width, UINT height, const std::vector<std::uint8_t>& pixels);
 [[nodiscard]] Microsoft::WRL::ComPtr<IDataObject> create_image_data_object(const ImageClipboardPayload& payload);
 [[nodiscard]] Microsoft::WRL::ComPtr<IDataObject> create_clipboard_data_object(
     const smk::core::ClipboardEntry& entry, smk::core::PasteMode mode,
-    std::optional<std::wstring> plain_text_override = std::nullopt);
+    std::optional<smk::core::ClipboardText> plain_text_override = std::nullopt);
 
 } // namespace smk::windows

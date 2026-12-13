@@ -20,6 +20,7 @@ namespace smk::windows {
 namespace {
 
 constexpr wchar_t kWindowClass[] = L"SuperMiddleKeyNativeClipboardListener";
+constexpr UINT kCapturedMessage = WM_APP + 42; // 后台捕获结果就绪。
 constexpr UINT kAttemptPasteMessage = WM_APP + 41;
 constexpr UINT_PTR kRetryTimer = 1;
 constexpr UINT_PTR kSendPasteTimer = 2;
@@ -62,6 +63,7 @@ std::wstring decode_text_bytes(const void* memory, std::size_t byte_count, bool 
     }
     const auto* bytes = static_cast<const char*>(memory);
     const auto* end = std::find(bytes, bytes + byte_count, '\0');
+    if (end - bytes > INT_MAX) return {};
     const auto length = static_cast<int>(end - bytes);
     if (!length) return {};
     int chars = MultiByteToWideChar(code_page, code_page == CP_UTF8 ? MB_ERR_INVALID_CHARS : 0,
@@ -80,9 +82,8 @@ std::wstring read_hglobal_text(HGLOBAL handle, bool unicode, UINT code_page) {
     if (!handle) return {};
     const void* memory = GlobalLock(handle);
     if (!memory) return {};
-    const auto result = decode_text_bytes(memory, GlobalSize(handle), unicode, code_page);
-    GlobalUnlock(handle);
-    return result;
+    struct Unlock { HGLOBAL handle; ~Unlock() { GlobalUnlock(handle); } } unlock{handle};
+    return decode_text_bytes(memory, GlobalSize(handle), unicode, code_page);
 }
 
 std::wstring read_stream_text(IStream* stream, bool unicode, UINT code_page) {
@@ -95,7 +96,7 @@ std::wstring read_stream_text(IStream* stream, bool unicode, UINT code_page) {
     for (;;) {
         ULONG read = 0;
         const HRESULT result = stream->Read(buffer.data(), static_cast<ULONG>(buffer.size()), &read);
-        if (FAILED(result) || bytes.size() + read > kMaximumBytes) return {};
+        if (FAILED(result) || read > buffer.size() || bytes.size() + read > kMaximumBytes) return {};
         bytes.insert(bytes.end(), buffer.data(), buffer.data() + read);
         if (result == S_FALSE || read == 0) break;
     }
@@ -109,11 +110,96 @@ bool send_ctrl_v(InputGeneration generation) {
 
 } // namespace
 
+// 后台取数与界面之间各有一个可替换的槽位。关闭后不再持有服务、窗口或历史的引用。
+struct ClipboardService::CaptureWorker {
+    std::mutex mutex; // 只保护请求和投递，不在持锁时访问外部来源。
+    HWND window = nullptr; // 仅在持锁时访问，停止前解除绑定。
+    HANDLE wake = CreateEventW(nullptr, FALSE, FALSE, nullptr); // 新请求或停止。
+    HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr); // 线程已退出取数循环。
+    ClipboardCaptureSource source; // 由工作线程独立取得和释放数据对象。
+    std::stop_source cancellation; // 当前请求的停止源。
+    std::optional<CaptureTask> pending; // 仍在队列中的最新申请。
+    std::optional<CaptureResult> ready; // 已完成的独立物化结果。
+
+    ~CaptureWorker() {
+        if (wake) CloseHandle(wake);
+        if (done) CloseHandle(done);
+    }
+
+    void run() {
+        const HRESULT initialized = OleInitialize(nullptr);
+        struct ApartmentGuard { bool active; ~ApartmentGuard() { if (active) OleUninitialize(); } } guard{SUCCEEDED(initialized)};
+        for (;;) {
+            const DWORD status = MsgWaitForMultipleObjectsEx(1, &wake, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            if (status == WAIT_OBJECT_0 + 1) {
+                MSG message{};
+                for (unsigned i = 0; i != 32 && PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE); ++i) {
+                    if (message.message == WM_QUIT) return;
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+                continue;
+            }
+            if (status != WAIT_OBJECT_0) return;
+            std::optional<CaptureTask> task;
+            {
+                std::scoped_lock lock(mutex);
+                if (!window) return;
+                task.swap(pending);
+            }
+            if (!task || task->cancellation.stop_requested()) continue;
+            auto result = SUCCEEDED(initialized) ? read_capture(source, *task) : CaptureResult{*task, initialized};
+            std::scoped_lock lock(mutex);
+            if (!window) return;
+            if (task->cancellation.stop_requested()) continue;
+            ready = std::move(result);
+            // 不把堆指针放入消息，退出与消息投递失败均由共享状态回收。
+            if (!PostMessageW(window, kCapturedMessage, 0, 0)) ready.reset();
+        }
+    }
+};
+
+bool ClipboardService::start_worker() {
+    if (!capture_source_.background_read) return true;
+    try {
+        auto state = std::make_shared<CaptureWorker>();
+        if (!state->wake || !state->done) return false;
+        state->window = window_;
+        state->source.read = capture_source_.read;
+        worker_thread_ = std::thread([state] {
+            try { state->run(); }
+            catch (...) { SMK_DIAGNOSTIC_EVENT("clipboard.worker", L"stage=exception"); }
+            SetEvent(state->done);
+        });
+        worker_ = std::move(state);
+        return true;
+    } catch (...) { return false; }
+}
+
+void ClipboardService::stop_worker(DWORD timeout_ms) noexcept {
+    if (!worker_) return;
+    {
+        std::scoped_lock lock(worker_->mutex);
+        worker_->window = nullptr;
+        worker_->cancellation.request_stop();
+        worker_->pending.reset();
+        worker_->ready.reset();
+        SetEvent(worker_->wake);
+    }
+    // 外部来源可能在不可中断的同步调用中；线程不捕获 this，超时后不会回写已析构对象。
+    if (WaitForSingleObject(worker_->done, timeout_ms) == WAIT_OBJECT_0) worker_thread_.join();
+    else worker_thread_.detach();
+    worker_.reset();
+}
+
 ClipboardService::ClipboardService(smk::core::ClipboardHistory& history, ChangedCallback changed, bool capture_images,
     ClipboardCaptureSource capture_source)
     : history_(history), changed_(std::move(changed)), capture_source_(std::move(capture_source)),
       capture_images_(capture_images) {
-    if (!capture_source_.read) capture_source_.read = [](IDataObject** data) { return OleGetClipboard(data); };
+    if (!capture_source_.read) {
+        capture_source_.background_read = true;
+        capture_source_.read = [](IDataObject** data) { return OleGetClipboard(data); };
+    }
     if (!capture_source_.sequence) capture_source_.sequence = [] { return GetClipboardSequenceNumber(); };
     if (!capture_source_.contains_image) capture_source_.contains_image = clipboard_has_image_format;
 }
@@ -129,10 +215,17 @@ bool ClipboardService::start(HINSTANCE instance) {
     RegisterClassExW(&window_class);
     window_ = CreateWindowExW(0, kWindowClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, instance, this);
     if (!window_) return false;
-    return AddClipboardFormatListener(window_) != FALSE;
+    return AddClipboardFormatListener(window_) != FALSE && start_worker();
 }
 
 void ClipboardService::cancel_capture_requests() noexcept {
+    if (worker_) {
+        std::scoped_lock lock(worker_->mutex);
+        worker_->cancellation.request_stop();
+        worker_->pending.reset();
+        worker_->ready.reset();
+    }
+    scheduled_clear_generation_ = history_.clear_generation();
     if (window_) {
         KillTimer(window_, kCaptureTimer);
         KillTimer(window_, kCaptureRetryTimer);
@@ -153,6 +246,11 @@ bool ClipboardService::owns_current_clipboard() const noexcept {
 void ClipboardService::set_capture_images(bool enabled) noexcept {
     if (capture_images_ == enabled) return;
     capture_images_ = enabled;
+    if (!enabled) {
+        history_.cancel_image_import();
+        cancel_capture_requests();
+        if (!capture_suspended_) resume_capture();
+    }
     if (enabled && !capture_suspended_ && capture_source_.contains_image()) {
         last_complete_capture_sequence_ = 0;
         resume_capture();
@@ -171,6 +269,7 @@ void ClipboardService::resume_capture(ClipboardCapturePauseReason reason) noexce
     capture_suspended_ = capture_pause_reasons_ != 0;
     if (!window_ || capture_suspended_) return;
     // 重复的自动唤醒和用户解锁通知合并为一次补读，不在系统广播栈内调用来源程序。
+    recovery_clear_generation_ = history_.clear_generation();
     capture_recovery_due_at_ = GetTickCount64() + kCaptureRecoveryDelayMs;
     if (!SetTimer(window_, kCaptureRecoveryTimer, kCaptureRecoveryDelayMs, nullptr)) {
         capture_recovery_due_at_ = 0;
@@ -178,7 +277,9 @@ void ClipboardService::resume_capture(ClipboardCapturePauseReason reason) noexce
     }
 }
 
-void ClipboardService::stop() {
+void ClipboardService::stop(DWORD timeout_ms) {
+    const auto deadline = GetTickCount64() + timeout_ms;
+    stop_worker(timeout_ms);
     if (window_) {
         KillTimer(window_, kRetryTimer);
         KillTimer(window_, kSendPasteTimer);
@@ -194,6 +295,7 @@ void ClipboardService::stop() {
             if (OleIsCurrentClipboard(owned_clipboard_.Get()) != S_OK) break;
             flush_result = OleFlushClipboard();
             if (SUCCEEDED(flush_result) || !should_retry_clipboard_flush(flush_result, attempt)) break;
+            if (GetTickCount64() + kClipboardFlushRetryIntervalMs >= deadline) break;
             Sleep(kClipboardFlushRetryIntervalMs);
         }
         if (FAILED(flush_result)) {
@@ -212,12 +314,28 @@ LRESULT CALLBACK ClipboardService::window_proc(HWND window, UINT message, WPARAM
         self->window_ = window;
         SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
     }
-    return self ? self->handle_message(message, wparam, lparam) : DefWindowProcW(window, message, wparam, lparam);
+    if (!self) return DefWindowProcW(window, message, wparam, lparam);
+    try { return self->handle_message(message, wparam, lparam); }
+    catch (...) {
+        self->cancel_capture_requests();
+        self->cancel_pending_paste();
+        SMK_DIAGNOSTIC_EVENT("clipboard.window", L"stage=exception");
+        return 0;
+    }
 }
 
 LRESULT ClipboardService::handle_message(UINT message, WPARAM wparam, LPARAM lparam) {
     if ((pending_entry_ || paste_target_ || clipboard_replaced_)
         && !keyboard_input().accepts(pending_input_generation_)) cancel_pending_paste();
+    if (message == kCapturedMessage && worker_) {
+        std::optional<CaptureResult> reply;
+        {
+            std::scoped_lock lock(worker_->mutex);
+            reply.swap(worker_->ready);
+        }
+        if (reply && finish_capture(std::move(*reply)) == CaptureAttempt::busy) schedule_capture_retry();
+        return 0;
+    }
     if (message == WM_CLIPBOARDUPDATE) {
         const bool recovery_pending = capture_recovery_due_at_ != 0;
         cancel_capture_requests();
@@ -245,7 +363,7 @@ LRESULT ClipboardService::handle_message(UINT message, WPARAM wparam, LPARAM lpa
         if (!capture_recovery_due_at_ || GetTickCount64() < capture_recovery_due_at_) return 0;
         KillTimer(window_, kCaptureRecoveryTimer);
         capture_recovery_due_at_ = 0;
-        if (capture_suspended_) return 0;
+        if (capture_suspended_ || recovery_clear_generation_ != history_.clear_generation()) return 0;
         const ULONGLONG now = GetTickCount64();
         if (now < suppress_capture_until_ || pending_entry_ || paste_target_ || clipboard_replaced_) {
             resume_capture();
@@ -312,11 +430,10 @@ std::wstring ClipboardService::read_text_format(IDataObject* data, CLIPFORMAT fo
     FORMATETC request{format, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL | TYMED_ISTREAM};
     STGMEDIUM medium{};
     if (FAILED(data->GetData(&request, &medium))) return {};
-    const auto result = medium.tymed == TYMED_ISTREAM
-        ? read_stream_text(medium.pstm, unicode, code_page)
-        : read_hglobal_text(medium.hGlobal, unicode, code_page);
-    ReleaseStgMedium(&medium);
-    return result;
+    struct Release { STGMEDIUM& value; ~Release() { ReleaseStgMedium(&value); } } release{medium};
+    if (medium.tymed == TYMED_ISTREAM) return read_stream_text(medium.pstm, unicode, code_page);
+    if (medium.tymed == TYMED_HGLOBAL) return read_hglobal_text(medium.hGlobal, unicode, code_page);
+    return {};
 }
 
 std::wstring ClipboardService::make_id() {
@@ -337,7 +454,7 @@ bool ClipboardService::capture_current() {
     scheduled_capture_sequence_ = capture_source_.sequence();
     const auto result = capture_current_once();
     if (result == CaptureAttempt::busy) schedule_capture_retry();
-    return result == CaptureAttempt::captured;
+    return result == CaptureAttempt::captured || result == CaptureAttempt::queued;
 }
 
 ClipboardService::CaptureAttempt ClipboardService::capture_current_once() {
@@ -362,19 +479,49 @@ ClipboardService::CaptureAttempt ClipboardService::capture_current_once() {
         L"sequence={} attempt={} image_expected={} owner_pid={}", sequence,
         capture_retry_state_.attempt(), expects_image, owner_pid));
 #endif
-    IDataObject* raw = nullptr;
-    const HRESULT clipboard_result = capture_source_.read(&raw);
-    std::unique_ptr<IDataObject, void (*)(IDataObject*)> data(raw, [](IDataObject* value) { value->Release(); });
-    if (generation != scheduled_capture_generation_ || capture_suspended_) return CaptureAttempt::unavailable;
-    if (FAILED(clipboard_result) || !raw) {
+    if (scheduled_clear_generation_ != history_.clear_generation()) return CaptureAttempt::unavailable;
+    CaptureTask task{generation, sequence, capture_images, expects_image, {}};
+    if (worker_) {
+        std::scoped_lock lock(worker_->mutex);
+        worker_->cancellation.request_stop();
+        worker_->cancellation = std::stop_source{};
+        task.cancellation = worker_->cancellation.get_token();
+        worker_->pending = task;
+        if (SetEvent(worker_->wake)) return CaptureAttempt::queued;
+        worker_->pending.reset();
+        return CaptureAttempt::busy;
+    }
+    // 同线程注入来源保留原有重入测试契约。
+    return finish_capture(read_capture(capture_source_, task));
+}
+
+ClipboardService::CaptureResult ClipboardService::read_capture(
+    const ClipboardCaptureSource& source, CaptureTask task) noexcept {
+    CaptureResult reply{task};
+    try {
+        Microsoft::WRL::ComPtr<IDataObject> data;
+        reply.status = source.read(data.GetAddressOf());
+        if (SUCCEEDED(reply.status) && !data) reply.status = E_POINTER;
+        if (SUCCEEDED(reply.status) && !task.cancellation.stop_requested()) {
+            reply.entry = create_entry_from_data_object(data.Get(), task.capture_images, &reply.diagnostics, task.cancellation);
+        }
+    } catch (const std::bad_alloc&) { reply.status = E_OUTOFMEMORY; }
+    catch (...) { reply.status = E_FAIL; }
+    return reply;
+}
+
+ClipboardService::CaptureAttempt ClipboardService::finish_capture(CaptureResult result) {
+    auto& [task, clipboard_result, diagnostics, entry] = result;
+    const auto& [generation, sequence, capture_images, expects_image, cancellation] = task;
+    if (generation != scheduled_capture_generation_ || capture_suspended_ || capture_images != capture_images_
+        || cancellation.stop_requested() || scheduled_clear_generation_ != history_.clear_generation()
+        || pending_entry_ || paste_target_ || clipboard_replaced_
+        || GetTickCount64() < suppress_capture_until_ || owns_current_clipboard()) return CaptureAttempt::unavailable;
+    if (FAILED(clipboard_result)) {
         SMK_DIAGNOSTIC_EVENT("clipboard.capture_failed", std::format(
             L"stage=clipboard hr=0x{:08X} sequence={}", static_cast<unsigned>(clipboard_result), sequence));
         return is_retryable_clipboard_error(clipboard_result) ? CaptureAttempt::busy : CaptureAttempt::unavailable;
     }
-    ImageReadDiagnostics diagnostics;
-    auto entry = create_entry_from_data_object(data.get(), capture_images, &diagnostics);
-    if (generation != scheduled_capture_generation_ || capture_suspended_ || capture_images != capture_images_
-        || GetTickCount64() < suppress_capture_until_ || owns_current_clipboard()) return CaptureAttempt::unavailable;
     const DWORD completed_sequence = capture_source_.sequence();
     // OLE（对象链接与嵌入）取数可能泵消息；复制已变更时重试，避免混用两次内容。
     if (sequence != 0 && completed_sequence != sequence) {
@@ -401,34 +548,45 @@ ClipboardService::CaptureAttempt ClipboardService::capture_current_once() {
         if (capture_retry_state_.attempt() < ClipboardCaptureRetryState::kMaximumAttempts) return CaptureAttempt::busy;
         SMK_DIAGNOSTIC_EVENT("clipboard.capture_retry_exhausted", std::format(L"sequence={}", completed_sequence));
     }
-    if (!entry) return CaptureAttempt::unavailable;
+    if (!entry || generation != scheduled_capture_generation_ || cancellation.stop_requested()
+        || scheduled_clear_generation_ != history_.clear_generation()) return CaptureAttempt::unavailable;
     if (entry->is_image_content) entry->source_clipboard_sequence = completed_sequence;
     entry->id = make_id();
     history_.add_or_promote(std::move(*entry));
     if (!missing_image) last_complete_capture_sequence_ = completed_sequence;
+    SMK_DIAGNOSTIC_EVENT("clipboard.history", std::format(L"items={} payload_bytes={} over_budget={}",
+        history_.entries().size(), history_.payload_bytes(), history_.over_soft_budget()));
     if (changed_) changed_();
     return CaptureAttempt::captured;
 }
 
 std::optional<smk::core::ClipboardEntry> ClipboardService::create_entry_from_data_object(
-    IDataObject* data, bool capture_images, ImageReadDiagnostics* diagnostics) {
+    IDataObject* data, bool capture_images, ImageReadDiagnostics* diagnostics, std::stop_token cancellation) {
     if (diagnostics) *diagnostics = {};
-    if (!data) return std::nullopt;
+    if (!data || cancellation.stop_requested()) return std::nullopt;
     smk::core::ClipboardEntry entry;
     entry.plain_text = read_text_format(data, CF_UNICODETEXT, true);
+    if (cancellation.stop_requested()) return std::nullopt;
     if (entry.plain_text.empty()) entry.plain_text = read_text_format(data, CF_TEXT, false, CP_ACP);
+    if (cancellation.stop_requested()) return std::nullopt;
     entry.html_text = read_text_format(data, static_cast<CLIPFORMAT>(RegisterClipboardFormatW(L"HTML Format")), false);
+    if (cancellation.stop_requested()) return std::nullopt;
     entry.rtf_text = read_text_format(data, static_cast<CLIPFORMAT>(RegisterClipboardFormatW(L"Rich Text Format")), false);
+    if (cancellation.stop_requested()) return std::nullopt;
     entry.csv_text = read_text_format(data, static_cast<CLIPFORMAT>(RegisterClipboardFormatW(L"Csv")), false);
-    entry.tsv_text = entry.plain_text.find(L'\t') != std::wstring::npos ? entry.plain_text : L"";
+    if (cancellation.stop_requested()) return std::nullopt;
+    if (entry.plain_text.str().find(L'\t') != std::wstring::npos) entry.tsv_text = entry.plain_text;
     entry.looks_like_spreadsheet = !entry.csv_text.empty() || !entry.tsv_text.empty()
         || contains_ignore_case(entry.html_text, L"<table");
-    entry.looks_like_single_cell = !entry.plain_text.empty() && entry.plain_text.find_first_of(L"\t\r\n") == std::wstring::npos;
+    entry.looks_like_single_cell = !entry.plain_text.empty() && entry.plain_text.str().find_first_of(L"\t\r\n") == std::wstring::npos;
     if (capture_images && !entry.looks_like_spreadsheet) {
-        if (auto image = read_image_payload(data, diagnostics)) {
+        if (auto image = read_image_payload(data, diagnostics, cancellation)) {
             entry.image_png_bytes = std::make_shared<const std::vector<std::uint8_t>>(std::move(image->png));
-            entry.preview_image_png_bytes = std::make_shared<const std::vector<std::uint8_t>>(std::move(image->preview_png));
+            entry.preview_image_png_bytes = image->preview_png == *entry.image_png_bytes
+                ? entry.image_png_bytes
+                : std::make_shared<const std::vector<std::uint8_t>>(std::move(image->preview_png));
             entry.image_hash = image->sha256;
+            entry.normalized_image = true;
             entry.image_width = image->width;
             entry.image_height = image->height;
             SMK_DIAGNOSTIC_EVENT("clipboard.image_capture", std::format(L"width={} height={} png_bytes={} preview_bytes={}",
@@ -437,15 +595,16 @@ std::optional<smk::core::ClipboardEntry> ClipboardService::create_entry_from_dat
         }
     }
     entry.is_image_content = should_capture_as_image(entry);
+    if (cancellation.stop_requested()) return std::nullopt;
     if (entry.is_image_content) {
-        entry.native_image_payload = capture_native_image_payload(data);
+        entry.native_image_payload = capture_native_image_payload(data, {.cancellation = cancellation});
         if (entry.has_native_image_payload()) {
             SMK_DIAGNOSTIC_EVENT("clipboard.native_image_capture",
                 std::format(L"formats={} bytes={}", entry.native_image_payload->formats.size(),
                     entry.native_image_payload->total_bytes));
         }
     }
-    entry.display_text = entry.is_image_content ? L"[图片]" : entry.plain_text.substr(0, std::min<std::size_t>(entry.plain_text.size(), 80));
+    entry.display_text = entry.is_image_content ? L"[图片]" : entry.plain_text.str().substr(0, std::min<std::size_t>(entry.plain_text.size(), 80));
     if (entry.plain_text.empty() && entry.html_text.empty() && entry.rtf_text.empty()
         && entry.csv_text.empty() && !entry.has_image()) return std::nullopt;
     return entry;
@@ -565,7 +724,7 @@ bool ClipboardService::attempt_pending_paste() {
     if (written) {
         pending_clipboard_sequence_ = GetClipboardSequenceNumber();
         suppress_capture_until_ = GetTickCount64() + 300;
-        pending_entry_.reset(); KillTimer(window_, kRetryTimer);
+        pending_entry_.reset(); pending_plain_text_.clear(); KillTimer(window_, kRetryTimer);
         if (!SetTimer(window_, kSendPasteTimer, kRetryIntervalMs, nullptr)) {
             fail_pending_paste(L"send_timer", GetLastError());
             return false;

@@ -13,6 +13,7 @@
 #include <optional>
 #include <stop_token>
 #include <string>
+#include <thread>
 
 namespace smk::updater {
 
@@ -34,12 +35,14 @@ public:
 
     NativeUpdateCoordinator(HINSTANCE instance, std::filesystem::path executable,
         desktop_update_kit::ClientOptions client_options,
-        bool acceleration, bool ui_enabled, ExitCallback exit_callback);
+        bool acceleration, bool ui_enabled, ExitCallback exit_callback,
+        std::shared_ptr<desktop_update_kit::HttpTransport> transport = {}); // 生产用默认传输，离线测试注入内存传输。
     ~NativeUpdateCoordinator() override;
 
     void set_observer(Observer observer) override;
     UpdateViewState state() const override;
     void check() override;
+    void start_download(bool acceleration) override; // 新下载使用草稿加速值，不修改默认值。
     void download_or_resume() override;
     void pause() override;
     void continue_in_background() override;
@@ -60,8 +63,11 @@ private:
     };
 
     static void deactivate_observer(const std::shared_ptr<ObserverSlot>& slot) noexcept;
-    void apply_snapshot(const desktop_update_kit::SessionSnapshot& snapshot);
-    void publish(UpdateViewState state);
+    void apply_snapshot(std::uint64_t generation); // 仅接受当前下载代次的通知。
+    bool transition(const std::function<bool(UpdateViewState&)>& edit); // 锁内检查和修改，按提交顺序通知窗口。
+    void finish_check(std::uint64_t generation, std::optional<desktop_update_kit::Release> release,
+        std::wstring error); // 检查任务完成或失败。
+    void signal_check_finished() noexcept; // 允许关闭阶段回收检查线程。
     std::vector<std::byte> updater_stub() const;
     static std::wstring widen(const std::string& text);
 
@@ -73,11 +79,14 @@ private:
     desktop_update_kit::DownloadSession session_;
     std::jthread check_thread_;
     mutable std::mutex mutex_;
+    std::recursive_mutex delivery_mutex_; // 串行化状态发布，回调时不持有状态锁。
     std::condition_variable check_finished_signal_;
     bool check_finished_{true};
     UpdateViewState state_;
     std::shared_ptr<ObserverSlot> observer_slot_;
     std::optional<desktop_update_kit::Release> release_;
+    bool default_acceleration_{true}; // 已保存的默认偏好，独立于活动下载。
+    std::uint64_t next_download_generation_{}; // 单调分配下载代次，重试也使用新代次。
     bool shutting_down_{};
     bool installation_started_{};
 };

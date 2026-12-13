@@ -33,7 +33,10 @@ struct CaptureDeadline {
     ULONGLONG start = GetTickCount64(); // 开始捕获时的系统计时值。
     std::uint32_t duration_ms; // 允许继续发起请求的时长预算。
 
-    [[nodiscard]] bool expired() const noexcept { return GetTickCount64() - start >= duration_ms; }
+    std::stop_token cancellation; // 由后台捕获任务传递。
+    [[nodiscard]] bool expired() const noexcept {
+        return cancellation.stop_requested() || GetTickCount64() - start >= duration_ms;
+    }
 };
 
 struct OwnedMedium {
@@ -622,7 +625,8 @@ std::shared_ptr<const ClipboardNativePayload> capture_native_image_payload(
     IDataObject* source, const NativeClipboardCaptureLimits& limits) {
     if (!source || !limits.max_enumerated_formats || !limits.max_format_bytes || !limits.max_total_bytes ||
         !limits.max_formats || !limits.max_duration_ms) return {};
-    const CaptureDeadline deadline{.duration_ms = limits.max_duration_ms};
+    const CaptureDeadline deadline{.duration_ms = limits.max_duration_ms, .cancellation = limits.cancellation};
+    if (deadline.expired()) return {};
     ComPtr<IEnumFORMATETC> enumerator;
     if (FAILED(source->EnumFormatEtc(DATADIR_GET, enumerator.GetAddressOf())) || !enumerator) return {};
 
@@ -678,7 +682,7 @@ std::shared_ptr<const ClipboardNativePayload> capture_native_image_payload(
         }
     }
 
-    if (payload->formats.empty()) return {};
+    if (limits.cancellation.stop_requested() || payload->formats.empty()) return {};
     try {
         payload->sha256 = hash_payload(*payload);
     } catch (const std::bad_alloc&) {

@@ -67,12 +67,6 @@ bool is_firefox(const std::wstring& path) {
     return name == L"firefox.exe" || name == L"waterfox.exe";
 }
 
-bool is_browser(const std::wstring& path) {
-    const auto name = file_name(path);
-    return name == L"msedge.exe" || name == L"chrome.exe" || name == L"brave.exe"
-        || name == L"opera.exe" || name == L"vivaldi.exe" || is_firefox(path);
-}
-
 std::wstring append_argument(std::wstring current, std::wstring_view argument) {
     if (!current.empty()) current.push_back(L' ');
     current.append(argument);
@@ -540,6 +534,12 @@ bool dispatch_extended_hotkey(
 
 bool send_extended_hotkey(const std::vector<WORD>& keys) {
     return keyboard_input().send_chord(keys, keyboard_input().generation());
+}
+
+bool is_browser(const std::wstring& path) {
+    const auto name = file_name(path);
+    return name == L"msedge.exe" || name == L"chrome.exe" || name == L"brave.exe"
+        || name == L"opera.exe" || name == L"vivaldi.exe" || is_firefox(path);
 }
 
 std::optional<std::wstring> normalize_browser_launch_url(std::wstring_view value) {

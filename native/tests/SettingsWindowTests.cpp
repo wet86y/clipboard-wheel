@@ -28,6 +28,15 @@ void pump() {
     MSG message{};
     while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&message); DispatchMessageW(&message); }
 }
+// 普通滚轮分帧提交，等待动画结束后再检查末端位置。
+void settle_scroll() {
+    const auto until = GetTickCount64()+160;
+    do {
+        pump();
+        MsgWaitForMultipleObjectsEx(0,nullptr,10,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+    } while (GetTickCount64()<until);
+    pump();
+}
 HWND child_with_id(HWND parent, int id) {
     HWND result = nullptr;
     struct Search { int id; HWND* result; } search{id, &result};
@@ -211,6 +220,8 @@ void shortcut_picker_tests() {
             wchar_t button_text[16]{};
             GetWindowTextW(action, button_text, static_cast<int>(std::size(button_text)));
             expect(wcscmp(button_text, L"清除") == 0, "重新打开设置后文件夹绑定仍然显示为已选择");
+            // 同一窗口的再次激活保留草稿。关闭本例后才能载入下一份独立测试模型。
+            SendMessageW(window, WM_CLOSE, 0, 0); pump();
         }
         // 仅清理本次测试创建并保存的受管快捷方式，不扫描其他用户绑定。
         if (fs::path(shortcut).stem().wstring().ends_with(marker)) store.reconcile(*saved, {}, {});
@@ -555,7 +566,7 @@ int main() {
         RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
         pump();
         validate_visible_control_pixels();
-        HWND basic_page = GetParent(child_with_id(window, 2010));
+        HWND basic_page = GetParent(GetParent(child_with_id(window, 2010)));
         RedrawWindow(basic_page, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
         pump();
         validate_visible_control_pixels();
@@ -594,7 +605,7 @@ int main() {
         validate_footer(960, 720);
         // 验证下方分组滚动后真正可见，避免将移出视口的控件误判成绘制失败。
         SendMessageW(basic_page, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<WORD>(-20 * WHEEL_DELTA)), 0);
-        pump();
+        settle_scroll();
         RECT basic_viewport{};
         GetClientRect(basic_page, &basic_viewport);
         for (const int id : {2016, 2017, 2020, 2021, 2018, 2019}) {
@@ -606,7 +617,7 @@ int main() {
                 && client_has_drawn_pixels(toggle), "滚动后基础开关与换行子开关完整显示并正确绘制");
         }
         SendMessageW(basic_page, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<WORD>(20 * WHEEL_DELTA)), 0);
-        pump();
+        settle_scroll();
         HWND tab = FindWindowExW(window, nullptr, WC_TABCONTROLW, nullptr);
         expect(tab && TabCtrl_GetItemCount(tab) == 3, "settings window exposes three tabs");
         const auto activate_tab = [&](int selected) {
@@ -629,12 +640,12 @@ int main() {
             hover_caption_item(item);
             validate_wheel_control_pixels();
         }
-        const HWND wheel_page = GetParent(child_with_id(window, 2030));
+        const HWND wheel_page = GetParent(GetParent(child_with_id(window, 2030)));
         SendMessageW(wheel_page, WM_MOUSEWHEEL,
             MAKEWPARAM(0, static_cast<WORD>(-WHEEL_DELTA)), 0);
         SendMessageW(wheel_page, WM_MOUSEWHEEL,
             MAKEWPARAM(0, static_cast<WORD>(-WHEEL_DELTA)), 0);
-        pump();
+        settle_scroll();
         HWND slot_mode = child_with_id(window, 2033);
         expect(client_has_drawn_pixels(slot_mode),
             "slot mode is painted after scrolling below the fixed-size preview");
@@ -706,7 +717,7 @@ int main() {
             while (GetTickCount64() < deadline) { pump(); Sleep(15); }
         }
 
-        HWND about_page = GetParent(child_with_id(window, 2041));
+        HWND about_page = GetParent(GetParent(child_with_id(window, 2041)));
         HWND repository = child_with_id(window, 2040);
         RECT about_page_bounds{}; GetClientRect(about_page, &about_page_bounds);
         const UINT about_dpi = GetDpiForWindow(about_page);
@@ -723,7 +734,7 @@ int main() {
         RECT repository_before{}; GetWindowRect(repository, &repository_before);
         SendMessageW(about_page, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<WORD>(-WHEEL_DELTA)),
             MAKELPARAM(notes_point.x, notes_point.y));
-        pump();
+        settle_scroll();
         RECT repository_after_note_scroll{}; GetWindowRect(repository, &repository_after_note_scroll);
         expect(EqualRect(&repository_before, &repository_after_note_scroll),
             "mouse wheel over overflowing release notes scrolls the nested log before the page");
@@ -752,7 +763,7 @@ int main() {
         for (int index = 0; index < 48; ++index)
             SendMessageW(about_page, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<WORD>(-WHEEL_DELTA)),
                 MAKELPARAM(notes_point.x, notes_point.y));
-        pump();
+        settle_scroll();
         RECT repository_after_boundary{}; GetWindowRect(repository, &repository_after_boundary);
         expect(repository_after_boundary.top < repository_before.top,
             "release-note wheel input transfers to page scrolling after the nested log reaches its boundary");

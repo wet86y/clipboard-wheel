@@ -77,3 +77,20 @@
 - 每条结构化日志都会立即刷新到磁盘，辅助进程被强制终止时也能保留最后到达的阶段。
 
 日志不会记录剪贴板正文、图片内容、完整文件路径、URL、窗口标题、用户输入或 `settings.json`。如果压缩包包含 `.dmp`，其中可能含模块路径及少量进程内存；收集脚本会明确警告，请只在你愿意提供这类诊断信息时回传。
+
+## 设置界面与后台任务性能字段
+
+以下采样仅在带诊断信息的优化配置启用。与[设置渲染回归](SETTINGS_RENDERING.md)的独立测试配合使用。正式包编译移除诊断采样。
+
+| 事件 | 解释 |
+|---|---|
+| `process.resources`（进程资源） | 心跳触发，约 30 秒汇总一次。日志线程读取 `cpu_percent`（处理器占用百分比）、`working_bytes`（工作集字节）、`private_bytes`（私有提交字节）、`gdi`（图形对象数）、`user`（窗口资源对象数）、`threads`（线程数）、`handles`（句柄数）。 |
+| 同一事件的输入指标 | `heartbeat_max_ms`（采样段内最大心跳间隔毫秒）、`message_max_ms`（主循环取出带时间戳消息时的最大排队毫秒数，排除按需生成的计时和绘制消息）。该值受系统时钟精度影响。 |
+| 同一事件的图标指标 | `icons`（缓存项数）、`icon_bytes`（像素及蒙版字节）、`hits`（命中）、`misses`（未命中）、`evictions`（淘汰）、`pending`（合并后的待处理数）、`stale`（取消、换代及队列满导致的失效订阅总数）。 |
+| `settings.layout_time`（页面布局耗时） | `page`（从零开始的页序）、`revision`（布局版本）、`elapsed_ms`（耗时毫秒）。普通滚动不应推进布局版本。 |
+| `settings.paint`（页面绘制） | 超过 16.67 毫秒或距上次记录至少一秒时采样。`cached`（底图完整复用）、`buffer_bytes`（底图及视口的估计字节）、`interval_ms`（与上次成功提交间隔，含无变化的静止时间）、`merged_scrolls`（本采样段合并的多余滚动请求数）。不要用抽样日志计算全帧百分位。 |
+| `wheel.first_frame`（轮盘首次提交）、`wheel.first_visible`（首次非透明提交） | `generation`（轮盘代次）、`elapsed_ms`（从请求显示算起的毫秒数）。动画记录的 `render_ms`、`interval_ms`、`skipped` 分别为渲染毫秒、帧间隔毫秒、累计跳过的帧数。 |
+| `clipboard.image_timing`（图片处理分段耗时） | `stage`（阶段）包括 `read`（读取）、`decode`（解码）、`encode`（编码）、`digest`（计算摘要）。`temporary_bytes`（阶段内可观测的数据量）不含编解码器内部临时内存。 |
+| `clipboard.history`（历史占用） | `items`（条目数）、`payload_bytes`（共享载荷去重后的字节估计）、`over_budget`（是否超出软预算）。 |
+
+性能采样仅使用时间、计数、布尔值和固定阶段名称，不写入输入内容、剪贴板数据、网址或路径。

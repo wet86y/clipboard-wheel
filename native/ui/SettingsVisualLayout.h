@@ -51,6 +51,7 @@ struct BasicPageLayout {
 };
 
 struct WheelPageLayout {
+    bool application = false; // 当前编辑器处于应用模式
     UiRect top_card{};
     UiRect extended_switch{};
     UiRect breakout_slider{};
@@ -99,7 +100,7 @@ struct AboutPageLayout {
 
 [[nodiscard]] SettingsChromeLayout make_settings_chrome_layout(double width, double height) noexcept;
 [[nodiscard]] BasicPageLayout make_basic_page_layout(double width) noexcept;
-[[nodiscard]] WheelPageLayout make_wheel_page_layout(double width, double viewport_height) noexcept;
+[[nodiscard]] WheelPageLayout make_wheel_page_layout(double width, double viewport_height, bool application = false) noexcept;
 [[nodiscard]] AboutPageLayout make_about_page_layout(double width, double viewport_height,
     AboutUpdatePresentation presentation) noexcept;
 

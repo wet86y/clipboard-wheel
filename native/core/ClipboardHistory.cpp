@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <optional>
+#include <array>
+#include <unordered_set>
 
 namespace smk::core {
 
@@ -66,9 +68,10 @@ bool ClipboardHistory::toggle_lock(const std::wstring& id) {
     return true;
 }
 
-void ClipboardHistory::clear() { entries_.clear(); }
+void ClipboardHistory::clear() { ++clear_generation_; entries_.clear(); }
 
 void ClipboardHistory::clear_unlocked() {
+    ++clear_generation_;
     std::erase_if(entries_, [](const ClipboardEntry& entry) { return !entry.is_locked; });
 }
 
@@ -83,14 +86,26 @@ std::vector<ClipboardEntry> ClipboardHistory::snapshot_for_wheel(std::size_t vis
     return result;
 }
 
-void ClipboardHistory::trim() {
-    while (entries_.size() > capacity_) {
-        const auto removable = std::find_if(entries_.rbegin(), entries_.rend(), [](const ClipboardEntry& entry) {
-            return !entry.is_locked;
-        });
-        if (removable == entries_.rend()) break;
-        entries_.erase(std::next(removable).base());
+std::size_t ClipboardHistory::payload_bytes() const {
+    // 正式配置最多八条，每条六种文本、两个位图和一个原生快照。
+    std::array<const void*, 8 * 9> seen{};
+    std::size_t used = 0;
+    std::unordered_set<const void*> overflow;
+    std::size_t total = 0;
+    const auto account = [&](const void* address, std::size_t bytes) {
+        if (!address || std::find(seen.begin(), seen.begin() + used, address) != seen.begin() + used) return;
+        if (used < seen.size()) seen[used++] = address;
+        else if (!overflow.insert(address).second) return;
+        total += bytes;
+    };
+    for (const auto& e : entries_) {
+        for (const auto* text : {&e.plain_text, &e.display_text, &e.html_text, &e.rtf_text, &e.csv_text, &e.tsv_text})
+            account(text->storage().get(), text->size() * sizeof(wchar_t));
+        account(e.image_png_bytes.get(), e.image_bytes().size());
+        account(e.preview_image_png_bytes.get(), e.preview_image_bytes().size());
+        if (e.native_image_payload) account(e.native_image_payload.get(), e.native_image_payload->total_bytes);
     }
+    return total;
 }
 
 } // namespace smk::core

@@ -34,7 +34,7 @@ PasteMode resolve_paste_mode(const ClipboardEntry& entry, PasteMode requested) n
     for (std::size_t index = 0; index + table.size() <= entry.html_text.size(); ++index) {
         bool match = true;
         for (std::size_t offset = 0; offset < table.size(); ++offset) {
-            if (std::towlower(entry.html_text[index + offset]) != table[offset]) { match = false; break; }
+            if (std::towlower(entry.html_text.str()[index + offset]) != table[offset]) { match = false; break; }
         }
         if (match) { has_table_html = true; break; }
     }
@@ -67,13 +67,15 @@ std::wstring clean_spreadsheet_plain_text(std::wstring_view text, bool remove_li
     const auto first = result.find_first_not_of(L"\r\n\u0085\u2028\u2029");
     if (first == std::wstring::npos) return {};
     const auto last = result.find_last_not_of(L"\r\n\u0085\u2028\u2029");
-    return result.substr(first, last - first + 1);
+    result.resize(last + 1);
+    if (first) result.erase(0, first);
+    return result;
 }
 
-std::wstring paste_plain_text(const ClipboardEntry& entry, bool clean_spreadsheet_text, bool remove_line_breaks) {
+ClipboardText paste_plain_text(const ClipboardEntry& entry, bool clean_spreadsheet_text, bool remove_line_breaks) {
     const auto& source = entry.plain_text.empty() ? entry.display_text : entry.plain_text;
     return clean_spreadsheet_text && entry.looks_like_spreadsheet
-        ? clean_spreadsheet_plain_text(source, remove_line_breaks)
+        ? ClipboardText(clean_spreadsheet_plain_text(source, remove_line_breaks))
         : source;
 }
 

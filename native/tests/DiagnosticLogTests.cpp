@@ -1,4 +1,5 @@
 #include "platform/windows/DiagnosticLog.h"
+#include "platform/windows/ShortcutIconResolver.h"
 
 #include <windows.h>
 
@@ -22,6 +23,11 @@ int main() {
         std::ofstream(log_directory / (L"native-diagnostic-old-" + std::to_wstring(index) + L".log")) << "old\n";
     SetEnvironmentVariableW(L"LOCALAPPDATA", temporary_root.c_str());
     smk::windows::diagnostic_initialize();
+    smk::windows::diagnostic_message_delay(35);
+    smk::windows::diagnostic_message_delay(7);
+    smk::windows::diagnostic_message_delay(0xffffffffUL); // 排除时间戳超前导致的无符号回绕。
+    SMK_DIAGNOSTIC_PROCESS_SAMPLE();
+    SMK_DIAGNOSTIC_PROCESS_SAMPLE(); // 相邻心跳只应触发一条资源快照。
     std::vector<std::thread> writers;
     for (int thread_index = 0; thread_index < 6; ++thread_index) {
         writers.emplace_back([thread_index] {
@@ -35,6 +41,14 @@ int main() {
     smk::windows::diagnostic_shutdown();
     std::ifstream input(path, std::ios::binary);
     const std::string contents((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    const auto resource = contents.find("process.resources");
+    if (resource == std::string::npos || contents.find("process.resources", resource + 1) != std::string::npos
+        || contents.find("private_bytes=") == std::string::npos || contents.find("heartbeat_max_ms=") == std::string::npos
+        || contents.find("message_max_ms=35") == std::string::npos || contents.find("stale=") == std::string::npos
+        || contents.find("icon_bytes=") == std::string::npos) {
+        std::cerr << "低频进程采样缺失或重复。\n";
+        return EXIT_FAILURE;
+    }
     if (contents.find("privacy.test") == std::string::npos
         || contents.find("[redacted]") == std::string::npos
         || contents.find("SECRET") != std::string::npos

@@ -1,7 +1,11 @@
 #include "platform/windows/DiagnosticLog.h"
 #include "Version.h"
 
+#include "platform/windows/ShortcutIconResolver.h"
+
 #include <windows.h>
+#include <psapi.h>
+#include <tlhelp32.h>
 
 #include <algorithm>
 #include <condition_variable>
@@ -18,7 +22,16 @@ constexpr std::size_t kMaximumQueuedLines = 4096;
 constexpr std::uint64_t kMaximumFileBytes = 2ULL * 1024ULL * 1024ULL;
 constexpr std::size_t kMaximumFiles = 12;
 
+thread_local DWORD max_queue_delay{}; // 只在主线程累积，随心跳采样清零。
+struct ProcessSample { // 心跳线程只收集少量内存数据，写入线程完成系统查询。
+    ShortcutIconCacheStats icons;
+    DWORD message_max_ms{}; // 取消息时观察到的最长排队时间。
+    ULONGLONG heartbeat_max_ms{}; // 窗口心跳间隔最大值。
+};
+
 struct Logger {
+    bool sample_pending = false; // 最多保留一个未处理资源快照。
+    ProcessSample sample{};
     std::mutex mutex;
     std::condition_variable changed;
     std::deque<std::string> lines;
@@ -130,12 +143,71 @@ void rotate_old_files() {
     for (std::size_t index = kMaximumFiles - 1; index < files.size(); ++index) std::filesystem::remove(files[index].path(), error);
 }
 
+DWORD process_threads() noexcept {
+    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return 0;
+    THREADENTRY32 info{sizeof(info)};
+    const DWORD pid = GetCurrentProcessId();
+    DWORD count = 0;
+    if (Thread32First(snapshot, &info)) {
+        do {
+            if (info.th32OwnerProcessID == pid) ++count;
+            info.dwSize = sizeof(info);
+        } while (Thread32Next(snapshot, &info));
+    }
+    CloseHandle(snapshot);
+    return count;
+}
+
+void record_sample(const ProcessSample& sample) noexcept {
+    try {
+        // 首次采样无前值，处理器占用率以 -1 标识。后续按逻辑处理器数量折算为整机比例。
+        static ULONGLONG previous_tick = 0, previous_cpu = 0;
+        const auto now = GetTickCount64();
+        const auto process = GetCurrentProcess();
+        FILETIME created{}, exited{}, kernel{}, user{};
+        double cpu_percent = -1.0;
+        if (GetProcessTimes(process, &created, &exited, &kernel, &user)) {
+            const auto ticks = [](const FILETIME& value) {
+                return (static_cast<ULONGLONG>(value.dwHighDateTime) << 32) | value.dwLowDateTime;
+            };
+            const auto cpu = ticks(kernel) + ticks(user);
+            if (previous_tick && now > previous_tick) {
+                const DWORD processors = std::max<DWORD>(1, GetActiveProcessorCount(ALL_PROCESSOR_GROUPS));
+                cpu_percent = (cpu - previous_cpu) / (100.0 * (now - previous_tick) * processors);
+            }
+            previous_tick = now;
+            previous_cpu = cpu;
+        }
+        PROCESS_MEMORY_COUNTERS_EX memory{sizeof(memory)};
+        (void)GetProcessMemoryInfo(process, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory));
+        DWORD handles = 0;
+        (void)GetProcessHandleCount(process, &handles);
+        const auto& icons = sample.icons;
+        // 字段依次为处理器占用百分比、工作集和私有提交字节、图形与用户对象、线程、句柄、
+        // 最大心跳间隔毫秒、图标缓存数量、像素字节、命中/未命中/淘汰累计次数、排队数。
+        diagnostic_event("process.resources", std::format(
+            L"cpu_percent={:.3f} working_bytes={} private_bytes={} gdi={} user={} threads={} handles={} "
+            L"heartbeat_max_ms={} icons={} icon_bytes={} hits={} misses={} evictions={} pending={} stale={} message_max_ms={}",
+            cpu_percent, memory.WorkingSetSize, memory.PrivateUsage, GetGuiResources(process, GR_GDIOBJECTS),
+            GetGuiResources(process, GR_USEROBJECTS), process_threads(), handles, sample.heartbeat_max_ms,
+            icons.count, icons.pixel_bytes, icons.hits, icons.misses, icons.evictions, icons.pending, icons.stale, sample.message_max_ms));
+    } catch (...) {}
+}
+
 void writer_loop() {
     for (;;) {
         std::string line;
         {
             std::unique_lock lock(logger.mutex);
-            logger.changed.wait(lock, [] { return logger.stopping || !logger.lines.empty(); });
+            logger.changed.wait(lock, [] { return logger.stopping || logger.sample_pending || !logger.lines.empty(); });
+            if (logger.sample_pending) {
+                const auto sample = logger.sample;
+                logger.sample_pending = false;
+                lock.unlock();
+                record_sample(sample);
+                continue;
+            }
             if (logger.lines.empty() && logger.stopping) break;
             line = std::move(logger.lines.front()); logger.lines.pop_front();
         }
@@ -149,6 +221,31 @@ void writer_loop() {
     }
     if (logger.file != INVALID_HANDLE_VALUE) { FlushFileBuffers(logger.file); CloseHandle(logger.file); logger.file = INVALID_HANDLE_VALUE; }
 }
+}
+
+void diagnostic_message_delay(unsigned long ms) noexcept {
+    if (ms < 0x80000000UL) max_queue_delay = std::max(max_queue_delay, ms);
+}
+
+void diagnostic_process_sample(ShortcutIconCacheStats (*stats)() noexcept) noexcept {
+    try {
+        static thread_local ULONGLONG last_beat = 0, last_report = 0, max_gap = 0;
+        const auto now = GetTickCount64();
+        if (last_beat) max_gap = std::max(max_gap, now - last_beat);
+        last_beat = now;
+        if (last_report && now - last_report < 30'000) return;
+        last_report = now;
+        const ProcessSample sample{stats(), max_queue_delay, max_gap};
+        max_queue_delay = 0;
+        max_gap = 0;
+        {
+            const std::scoped_lock lock(logger.mutex);
+            if (logger.stopping || !logger.writer.joinable()) return;
+            logger.sample = sample;
+            logger.sample_pending = true;
+        }
+        logger.changed.notify_one();
+    } catch (...) {}
 }
 
 void diagnostic_initialize() noexcept {

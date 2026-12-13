@@ -25,7 +25,7 @@ double estimate_text_width(const std::wstring& text, double font_size) noexcept 
 
 std::wstring take_preview_line(
     const std::wstring& text, std::size_t& index, double maximum_width, double font_size) {
-    const std::size_t start = index;
+    std::size_t start = index;
     double width = 0.0;
     while (index < text.size()) {
         const wchar_t character = text[index];
@@ -36,16 +36,20 @@ std::wstring take_preview_line(
         ++index;
         if (next_width > maximum_width) break;
     }
-    std::wstring line = text.substr(start, index - start);
-    while (!line.empty() && std::iswspace(line.front())) line.erase(line.begin());
-    while (!line.empty() && std::iswspace(line.back())) line.pop_back();
-    return line;
+    auto end = index;
+    while (start < end && std::iswspace(text[start])) ++start;
+    while (end > start && std::iswspace(text[end - 1])) --end;
+    return text.substr(start, end - start);
 }
 
 std::wstring add_ellipsis_to_fit(std::wstring text, double maximum_width, double font_size) {
     constexpr wchar_t ellipsis = L'\u2026';
     const double text_width = std::max(0.0, maximum_width - estimate_character_width(ellipsis, font_size));
-    while (!text.empty() && estimate_text_width(text, font_size) > text_width) text.pop_back();
+    auto actual = estimate_text_width(text, font_size);
+    while (!text.empty() && actual > text_width) {
+        actual -= estimate_character_width(text.back(), font_size);
+        text.pop_back();
+    }
     while (!text.empty() && std::iswspace(text.back())) text.pop_back();
     text.push_back(ellipsis);
     return text;
@@ -171,24 +175,55 @@ ConcentricSectorMetrics make_concentric_sector_metrics(
     };
 }
 
-std::wstring normalize_preview_text(const std::wstring& plain_text, const std::wstring& display_text) {
-    std::wstring text = plain_text.find_first_not_of(L" \t\r\n") != std::wstring::npos ? plain_text : display_text;
+namespace {
+// 首尾只移动下标。行首会跳过连续空格和换行，每段只需保留能填满最宽一行的空白。
+std::wstring normalized_prefix(std::wstring_view plain, std::wstring_view display,
+    std::size_t character_budget, std::size_t space_budget) {
+    auto source = plain.find_first_not_of(L" \t\r\n") != std::wstring_view::npos ? plain : display;
+    while (!source.empty() && std::iswspace(source.front())) source.remove_prefix(1);
+    while (!source.empty() && std::iswspace(source.back())) source.remove_suffix(1);
     std::wstring normalized;
-    normalized.reserve(text.size());
-    for (std::size_t index = 0; index < text.size(); ++index) {
-        const wchar_t character = text[index];
-        if (character == L'\r') {
-            if (index + 1 < text.size() && text[index + 1] == L'\n') ++index;
-            normalized.push_back(L'\n');
-        } else if (character == L'\t') {
-            normalized.append(4, L' ');
+    normalized.reserve(std::min(source.size(), character_budget));
+    std::size_t spaces = 0;
+    bool newline = false;
+    const bool bounded = space_budget != std::wstring::npos;
+    for (std::size_t i = 0; i < source.size(); ++i) {
+        const auto c = source[i];
+        if (c == L'\r' || c == L'\n') {
+            if (!newline) normalized.push_back(L'\n');
+            if (c == L'\r' && i + 1 < source.size() && source[i + 1] == L'\n') ++i;
+            newline = bounded;
+        } else if (c == L'\t' || c == L' ') {
+            if (newline || spaces >= space_budget) continue;
+            const auto width = std::min<std::size_t>(c == L'\t' ? 4 : 1, space_budget - spaces);
+            normalized.append(width, L' ');
+            spaces += width;
         } else {
-            normalized.push_back(character);
+            spaces = 0;
+            newline = false;
+            normalized.push_back(c);
+            if (--character_budget == 0) break;
         }
     }
-    while (!normalized.empty() && std::iswspace(normalized.front())) normalized.erase(normalized.begin());
-    while (!normalized.empty() && std::iswspace(normalized.back())) normalized.pop_back();
     return normalized;
+}
+} // namespace
+
+std::wstring normalize_preview_text(std::wstring_view plain_text, std::wstring_view display_text) {
+    return normalized_prefix(plain_text, display_text, std::wstring::npos, std::wstring::npos);
+}
+
+std::wstring normalize_preview_for_layout(std::wstring_view plain_text, std::wstring_view display_text,
+    const std::vector<double>& widths, double font_size) {
+    if (widths.empty() || !(font_size > 0)) return {};
+    std::size_t characters = 1, spaces = 1;
+    for (const auto width : widths) {
+        // 至少消耗一个字符，宽度估算沿用实际排版函数，额外保留一个溢出字符。
+        const double available = std::max(0.0, width);
+        characters += 1 + static_cast<std::size_t>(available / estimate_character_width(L'A', font_size));
+        spaces = std::max(spaces, 1 + static_cast<std::size_t>(available / estimate_character_width(L' ', font_size)));
+    }
+    return normalized_prefix(plain_text, display_text, characters, spaces);
 }
 
 WrappedPreviewText wrap_preview_text_centered(

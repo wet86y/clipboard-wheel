@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <functional>
 #include <optional>
+#include <mutex>
+#include <thread>
 #include <string_view>
 
 namespace smk::windows {
@@ -75,6 +77,7 @@ struct ClipboardCaptureSource {
     std::function<HRESULT(IDataObject**)> read; // 捕获取数入口；默认读取系统 OLE（对象链接与嵌入）剪贴板。
     std::function<DWORD()> sequence; // 当前剪贴板序列号；零表示无法确定。
     std::function<bool()> contains_image; // 当前是否公布了图片格式；允许测试使用独立内存来源。
+    bool background_read = false; // 系统取数始终后台执行，注入来源仅在独立创建数据对象时显式启用。
 };
 
 enum class ClipboardCapturePauseReason : unsigned {
@@ -109,7 +112,7 @@ public:
     ClipboardService& operator=(const ClipboardService&) = delete;
 
     bool start(HINSTANCE instance);
-    void stop();
+    void stop(DWORD timeout_ms = 5000);
     void set_capture_images(bool enabled) noexcept;
     void suspend_capture(ClipboardCapturePauseReason reason = ClipboardCapturePauseReason::session) noexcept;
     void resume_capture(ClipboardCapturePauseReason reason = ClipboardCapturePauseReason::session) noexcept;
@@ -117,15 +120,34 @@ public:
         clean_spreadsheet_plain_text_ = enabled;
         clean_spreadsheet_line_breaks_ = enabled && remove_line_breaks;
     }
-    bool capture_current();
+    bool capture_current(); // 返回已排队或同步捕获成功，最终提交仍通过历史变化通知。
     bool paste_entry(const smk::core::ClipboardEntry& entry, smk::core::PasteMode mode,
         InputGeneration generation = keyboard_input().generation());
     void cancel_pending_paste(); // 急停时取消两阶段粘贴，并按需恢复尚未粘贴的剪贴板。
     [[nodiscard]] static std::optional<smk::core::ClipboardEntry> create_entry_from_data_object(
-        IDataObject* data, bool capture_images, ImageReadDiagnostics* diagnostics = nullptr);
+        IDataObject* data, bool capture_images, ImageReadDiagnostics* diagnostics = nullptr,
+        std::stop_token cancellation = {});
 
 private:
-    enum class CaptureAttempt { captured, unavailable, busy };
+    enum class CaptureAttempt { captured, queued, unavailable, busy }; // 捕获结果，包括异步排队。
+    struct CaptureTask { // 单个捕获请求，只携带值和取消令牌。
+        std::uint64_t generation; // 捕获代次。
+        DWORD sequence; // 开始读取前的剪贴板序列。
+        bool capture_images; // 请求时图片开关。
+        bool expects_image; // 系统公布了图片格式。
+        std::stop_token cancellation; // 取消后停止后续昂贵处理。
+    };
+    struct CaptureResult { // 仅包含独立拥有的物化数据，不传递原始接口指针。
+        CaptureTask task; // 原申请，供提交前检查序列、代次和开关。
+        HRESULT status = E_FAIL; // 数据对象获取结果。
+        ImageReadDiagnostics diagnostics; // 格式存在性与可否重试等诊断。
+        std::optional<smk::core::ClipboardEntry> entry; // 完成物化后待提交的历史条目。
+    };
+    struct CaptureWorker; // 后台单线程单元，超时退出时仅保留工作线程独立状态。
+    static CaptureResult read_capture(const ClipboardCaptureSource& source, CaptureTask task) noexcept;
+    CaptureAttempt finish_capture(CaptureResult result);
+    bool start_worker();
+    void stop_worker(DWORD timeout_ms) noexcept;
 
     static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam);
     LRESULT handle_message(UINT message, WPARAM wparam, LPARAM lparam);
@@ -146,12 +168,15 @@ private:
     smk::core::ClipboardHistory& history_;
     ChangedCallback changed_;
     ClipboardCaptureSource capture_source_; // 捕获专用系统访问入口，不改变粘贴及原始对象回放路径。
+    std::shared_ptr<CaptureWorker> worker_; // 任务和结果各一个槽位。
+    std::thread worker_thread_; // 仅负责实时读取，不处理粘贴和键盘输入。
+    std::uint64_t scheduled_clear_generation_ = 0; // 请求发起时清空历史的代次。
     bool capture_images_ = false;
     bool clean_spreadsheet_plain_text_ = false;
     bool clean_spreadsheet_line_breaks_ = false; // 换行清洗，仅在父清洗开关开启时生效。
     std::optional<smk::core::ClipboardEntry> pending_entry_;
     smk::core::PasteMode pending_mode_ = smk::core::PasteMode::smart;
-    std::wstring pending_plain_text_;
+    smk::core::ClipboardText pending_plain_text_; // 已清洗或与原文共享的粘贴内容。
     ULONGLONG pending_started_ = 0;
     HWND paste_target_ = nullptr;
     InputGeneration pending_input_generation_ = 0; // 发起粘贴时的输入代次。
@@ -169,6 +194,7 @@ private:
     unsigned capture_pause_reasons_ = 0; // 尚未解除的会话和电源暂停原因位集合。
     bool capture_in_progress_ = false; // OLE（对象链接与嵌入）泵消息时禁止递归读取。
     ULONGLONG capture_retry_due_at_ = 0; // 当前重试的有效到期时刻，零表示未安排。
+    std::uint64_t recovery_clear_generation_ = 0; // 安排恢复补读时的清空代次。
     ULONGLONG capture_recovery_due_at_ = 0; // 当前恢复补读的有效到期时刻，过滤取消后残留的消息。
     Microsoft::WRL::ComPtr<IDataObject> owned_clipboard_;
     Microsoft::WRL::ComPtr<IDataObject> original_clipboard_;

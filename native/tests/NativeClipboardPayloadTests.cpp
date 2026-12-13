@@ -391,6 +391,12 @@ void test_filter_and_limits() {
     const auto small_record = fixture(L"WPS Test Small Object", TYMED_HGLOBAL, {5, 6, 7, 8});
     auto source = source_object({failed, large, small_record});
     smk::windows::NativeClipboardCaptureLimits limits;
+    std::stop_source cancelled;
+    cancelled.request_stop();
+    limits.cancellation = cancelled.get_token();
+    expect(!smk::windows::capture_native_image_payload(source.Get(), limits) && source->requests == 0,
+        "已取消的捕获不再向来源请求原始格式");
+    limits.cancellation = {};
     limits.max_format_bytes = 8;
     limits.max_total_bytes = 8;
     const auto payload = smk::windows::capture_native_image_payload(source.Get(), limits);
@@ -495,7 +501,10 @@ void test_capture_and_replay_integration() {
     expect(entry && entry->is_image_content && entry->has_image() && entry->native_image_payload,
         "runtime image capture retains the image preview and original object data together");
     if (!entry) return;
+    const auto owners = entry->image_png_bytes.use_count();
     auto replay = smk::windows::create_clipboard_data_object(*entry, smk::core::PasteMode::formatted);
+    expect(entry->normalized_image && entry->image_png_bytes.use_count() == owners + 1,
+        "图片回放复用已经校验过的无损图片，不再重新编码");
     expect(replay && read_data(replay.Get(), objects.format) == objects.bytes,
         "history replay exposes original drawing data after its source is gone");
     FORMATETC dib{CF_DIBV5, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
