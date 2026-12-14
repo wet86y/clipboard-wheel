@@ -12,6 +12,7 @@
 namespace smk::windows {
 
 using InputGeneration = std::uint64_t; // 输入代次；最低位为暂停锁存，旧代次永不复用。
+inline constexpr ULONG_PTR kInputMarker = 0x534D4B49; // SMKI：本程序的模拟键盘输入标记。
 using KeyboardEventSender = std::function<bool(WORD key, bool key_up)>; // 按键发送器，true 表示松开。
 using KeyboardDownQuery = std::function<bool(WORD key)>; // 查询当前按下状态，测试可注入替身。
 

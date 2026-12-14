@@ -136,7 +136,7 @@ void verify() {
     Updates updates;
     smk::ui::SettingsWindow s;
     smk::core::AppSettings model;
-    check(s.create(GetModuleHandleW(nullptr),{},&updates,L"2.2.2"),"创建设置窗口失败");
+    check(s.create(GetModuleHandleW(nullptr),{},&updates,L"2.2.3"),"创建设置窗口失败");
     s.show(model); pump();
     HWND root = FindWindowW(L"SuperMiddleKeyNativeSettings",nullptr);
     check(root && IsWindowVisible(root),"未找到测试窗口");

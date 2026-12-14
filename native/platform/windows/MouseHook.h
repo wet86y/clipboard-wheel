@@ -46,7 +46,7 @@ enum class MouseHookEvent : std::uint32_t {
     right_down,
     cancel,
     availability_changed,
-    emergency_pause, // 连按两次 Esc/Win（取消键/Windows 键）暂停捕获。
+    emergency_pause, // 连按两次 Esc（取消键）暂停捕获。
 };
 
 // 离散鼠标事件点位队列：由持有者加锁，避免连续右键覆盖之前尚未处理的坐标。

@@ -931,12 +931,6 @@ LRESULT SettingsWindow::handle_message(UINT message, WPARAM wparam, LPARAM lpara
         break;
     case WM_MOUSEWHEEL:
         return SendMessageW(pages_[active_tab_], message, wparam, lparam);
-    case WM_ACTIVATE:
-        if (LOWORD(wparam) == WA_INACTIVE && hotkey_recorder_.recording()) {
-            cancel_hotkey_recording();
-            update_slot_editor();
-        }
-        break;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: paint_window(); return 0;
     case WM_SIZE:
@@ -1066,6 +1060,7 @@ LRESULT SettingsWindow::handle_message(UINT message, WPARAM wparam, LPARAM lpara
         if (hotkey_recorder_.recording()) return 0;
         break;
     case kHotkeyCapturedMessage:
+        // 钩子仅投递前台按键。失焦时保留草稿和已排队的按键，切回后继续录制。
         if (hotkey_recorder_.recording()) record_hotkey(wparam, lparam);
         return 0;
     case WM_COMMAND: {
@@ -1103,7 +1098,7 @@ LRESULT SettingsWindow::handle_message(UINT message, WPARAM wparam, LPARAM lpara
                 return 0;
             }
         }
-        if (id == kSave && notification == BN_CLICKED) { cancel_hotkey_recording(); save_controls(); return 0; }
+        if (id == kSave && notification == BN_CLICKED) { finish_hotkey_recording(); save_controls(); return 0; }
         if (id == kClose && notification == BN_CLICKED) { SendMessageW(window_, WM_CLOSE, 0, 0); return 0; }
         if ((id == kSixSectors || id == kEightSectors) && notification == BN_CLICKED) {
             select_sector_count(id == kSixSectors ? 6 : 8);

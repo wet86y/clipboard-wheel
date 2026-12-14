@@ -1,4 +1,5 @@
 #include "platform/windows/HotkeyCaptureHook.h"
+#include "platform/windows/HotkeyCodec.h"
 #include "platform/windows/KeyboardInput.h"
 #include "platform/windows/MouseHook.h"
 #include "platform/windows/TrayIcon.h"
@@ -184,7 +185,8 @@ void test_emergency_during_chord() {
 
 void test_reset_key_detection() {
     using namespace smk::windows;
-    for (const WORD key : {WORD{VK_ESCAPE}, WORD{VK_LWIN}, WORD{VK_RWIN}}) {
+    {
+        constexpr WORD key = VK_ESCAPE;
         FakeKeyboard sink;
         KeyboardInput input([&](WORD value, bool up) { return sink.send(value, up); },
             [&](WORD value) { return sink.down[value]; });
@@ -228,24 +230,24 @@ void test_reset_key_detection() {
 
     raw_key(input, VK_LWIN, true, 600);
     raw_key(input, VK_LWIN, false, 650);
-    raw_key(input, VK_RWIN, true, 700);
-    raw_key(input, VK_RWIN, false, 750);
-    raw_key(input, VK_RWIN, true, 800, 2);
-    raw_key(input, VK_RWIN, false, 850, 2);
+    raw_key(input, VK_ESCAPE, true, 700);
+    raw_key(input, VK_ESCAPE, false, 750);
+    raw_key(input, VK_ESCAPE, true, 800, 2);
+    raw_key(input, VK_ESCAPE, false, 850, 2);
     expect(!input.paused(), "different keys and different keyboards cannot pair taps");
 
-    raw_key(input, VK_RWIN, true, 875, 0);
-    raw_key(input, VK_RWIN, false, 925, 0);
+    raw_key(input, VK_ESCAPE, true, 875, 0);
+    raw_key(input, VK_ESCAPE, false, 925, 0);
     expect(!input.paused(), "events without a keyboard device never complete a gesture");
 
     input.pause();
     input.resume();
-    raw_key(input, VK_RWIN, true, 950, 2);
-    raw_key(input, VK_RWIN, false, 980, 2);
+    raw_key(input, VK_ESCAPE, true, 950, 2);
+    raw_key(input, VK_ESCAPE, false, 980, 2);
     expect(!input.paused(), "a tap before pause and resume cannot complete a gesture afterward");
     input.reset_physical_keys();
-    raw_key(input, VK_RWIN, true, 1000, 2);
-    raw_key(input, VK_RWIN, false, 1020, 2);
+    raw_key(input, VK_ESCAPE, true, 1000, 2);
+    raw_key(input, VK_ESCAPE, false, 1020, 2);
     expect(!input.paused(), "a keyboard observation reset discards earlier taps");
 
     raw_key(input, VK_LMENU, true, 1060);
@@ -273,13 +275,71 @@ void test_reset_key_detection() {
     HotkeyCaptureFilter filter;
     expect(!filter.handle(WM_KEYUP, VK_LCONTROL, 0, 0, true).suppress,
         "recording does not swallow the release of a key pressed before recording");
-    for (const UINT key : {VK_ESCAPE, VK_LWIN, VK_RWIN}) {
-        const auto decision = filter.handle(WM_KEYDOWN, key, 0, 0, true);
-        expect(!decision.suppress && !decision.deliver,
-            "the recording hook passes emergency keys through");
-    }
+    const auto escape = filter.handle(WM_KEYDOWN, VK_ESCAPE, 0, 0, true);
+    expect(!escape.suppress && !escape.deliver, "Escape remains reserved during recording");
     expect(!filter.handle(WM_KEYDOWN, 'C', 0, LLKHF_INJECTED, true).suppress,
         "recording cannot swallow cleanup or copy events injected by the input service");
+}
+
+void test_win_recording() {
+    using namespace smk::windows;
+    for (const WORD win : {WORD{VK_LWIN}, WORD{VK_RWIN}}) {
+        KeyboardInput input({}, {});
+        const auto generation = input.generation();
+        raw_key(input, win, true, 10);
+        raw_key(input, win, false, 40);
+        expect(input.accepts(generation), "a short Win tap keeps capture active");
+        raw_key(input, win, true, 70);
+        raw_key(input, win, false, 100);
+        expect(input.accepts(generation), "double Win never pauses capture");
+        raw_key(input, win, true, 120);
+        raw_key(input, win, true, 700);
+        raw_key(input, win, false, 1200);
+        expect(input.accepts(generation), "holding Win never pauses capture");
+        HotkeyCaptureFilter filter;
+        HotkeyRecordingSession recording;
+        const auto key = [&](DWORD vk, bool down, DWORD flags = 0, bool foreground = true) {
+            const auto result = filter.handle(down ? WM_KEYDOWN : WM_KEYUP, vk, 0, flags, foreground);
+            if (result.deliver) (void)recording.add(result.virtual_key, result.key_data);
+            return result;
+        };
+        recording.begin();
+        expect(!key(win, false).suppress && !key(win, true, 0, false).suppress,
+            "pre-held Win releases and background presses pass through");
+        expect(!filter.handle(WM_KEYDOWN, win, 0, LLKHF_INJECTED, true, kInputMarker).suppress,
+            "the application's own Win input passes through");
+        expect(key(win, true, LLKHF_INJECTED).suppress && key(win, false, LLKHF_INJECTED).suppress
+            && recording.finish() == L"Win", "remapped Win is captured without opening Start");
+        recording.begin();
+        const auto press = key(win, true);
+        expect(press.suppress && press.deliver && !key(win, true).deliver,
+            "capture Win once and suppress automatic repeats");
+        expect(key(win, false, 0, false).suppress && recording.finish() == L"Win",
+            "both Win keys record alone and releases remain paired after focus loss");
+        recording.begin();
+        key(win, true);
+        key('E', true);
+        key('E', false);
+        key(win, false);
+        expect(recording.finish() == L"Win+E" && !input.paused(), "Win+E records without pausing");
+        recording.begin();
+        key(win, true);
+        key(VK_LSHIFT, true);
+        key('S', true);
+        key('S', false);
+        key(VK_LSHIFT, false);
+        key(win, false);
+        expect(recording.finish() == L"Shift+Win+S", "record screenshot chord in canonical order");
+        recording.begin();
+        key(win, true);
+        key(win, false);
+        key(win, true);
+        expect(recording.recording(), "a second Win press keeps recording active");
+        key(win, false);
+        key('V', true);
+        key('V', false);
+        expect(recording.finish() == L"Win+V", "short Win taps allow subsequent keys to be recorded");
+    }
 }
 
 void test_raw_keyboard_registration() {
@@ -474,6 +534,7 @@ int main() {
     test_keyboard_releases();
     test_emergency_during_chord();
     test_reset_key_detection();
+    test_win_recording();
     test_raw_keyboard_registration();
     test_mouse_reset_pairing();
     test_tray_recovery();

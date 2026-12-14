@@ -982,7 +982,16 @@ int main() {
         if (slot_action && slot_value) {
             SendMessageW(GetParent(slot_action), WM_COMMAND,
                 MAKEWPARAM(2035, BN_CLICKED), reinterpret_cast<LPARAM>(slot_action));
-            SendMessageW(window, WM_KEYDOWN, VK_LCONTROL, 0);
+            constexpr UINT captured_key = WM_APP + 41; // 录制钩子向设置窗口投递物理按键。
+            // 钩子已截断按键，但失活通知可能先于队列中的按键投递。
+            PostMessageW(window, captured_key, VK_RWIN, 0);
+            SendMessageW(window, WM_ACTIVATE, WA_INACTIVE, 0);
+            pump();
+            SendMessageW(window, WM_ACTIVATE, WA_ACTIVE, 0);
+            SendMessageW(window, WM_KEYDOWN, VK_ESCAPE, 0);
+            wchar_t win_text[128]{};
+            GetWindowTextW(slot_value, win_text, static_cast<int>(std::size(win_text)));
+            expect(std::wstring(win_text) == L"Win", "right Win records alone while Escape stays reserved");
             settings.cancel_input_for_reset();
             wchar_t reset_action[64]{};
             GetWindowTextW(slot_action, reset_action, static_cast<int>(std::size(reset_action)));
@@ -995,6 +1004,9 @@ int main() {
             GetWindowTextW(slot_value, placeholder_text, static_cast<int>(std::size(placeholder_text)));
             expect(std::wstring(placeholder_text).find(L"Process") == std::wstring::npos,
                 "IME placeholder keys never appear in the live shortcut display");
+            SendMessageW(window, captured_key, VK_LWIN, 0);
+            SendMessageW(window, WM_ACTIVATE, WA_INACTIVE, 0);
+            SendMessageW(window, WM_ACTIVATE, WA_ACTIVE, 0);
             SendMessageW(window, WM_KEYDOWN, VK_LCONTROL, 0);
             SendMessageW(window, WM_KEYUP, VK_LCONTROL, 0);
             SendMessageW(window, WM_KEYDOWN, VK_LSHIFT, 0);
@@ -1003,7 +1015,7 @@ int main() {
             SendMessageW(window, WM_KEYUP, VK_F12, 0);
             wchar_t live_hotkey[128]{};
             GetWindowTextW(slot_value, live_hotkey, static_cast<int>(std::size(live_hotkey)));
-            expect(std::wstring(live_hotkey) == L"Ctrl+Shift+F12",
+            expect(std::wstring(live_hotkey) == L"Ctrl+Shift+Win+F12",
                 "settings recorder accumulates keys across separate press/release cycles");
             SendMessageW(GetParent(slot_action), WM_COMMAND,
                 MAKEWPARAM(2035, BN_CLICKED), reinterpret_cast<LPARAM>(slot_action));
@@ -1059,7 +1071,7 @@ int main() {
         expect(saved_settings.clipboard.clean_spreadsheet_plain_text,
             "save persists the spreadsheet text cleaning switch");
         expect(saved_settings.clipboard.clean_spreadsheet_line_breaks, "保存时同时持久化换行清洗子选项");
-        expect(saved_settings.wheel.extended_wheel.slots[0].hotkey == L"Ctrl+Shift+F12",
+        expect(saved_settings.wheel.extended_wheel.slots[0].hotkey == L"Ctrl+Shift+Win+F12",
             "ending a persistent recording commits the chord to the selected slot");
         for (int index = 0; index < smk::core::kExtendedSlotCount; ++index)
             expect(saved_settings.wheel.extended_wheel.slots[static_cast<std::size_t>(index)].name == L"槽位草稿 " + std::to_wstring(index + 1),
@@ -1068,6 +1080,10 @@ int main() {
         const auto persisted = saved_settings;
         allow_save = false;
         settings.show(persisted); pump();
+        wchar_t reopened_hotkey[128]{};
+        GetWindowTextW(slot_value, reopened_hotkey, static_cast<int>(std::size(reopened_hotkey)));
+        expect(std::wstring(reopened_hotkey) == L"Ctrl+Shift+Win+F12",
+            "切回窗口后继续录入的徽标键组合保存并重开后仍完整");
         expect(IsWindowEnabled(clean_line_breaks)
             && SendMessageW(clean_line_breaks, BM_GETCHECK, 0, 0) == BST_CHECKED,
             "重新打开已保存配置时恢复父子清洗开关");
@@ -1090,6 +1106,28 @@ int main() {
             && Button_GetCheck(clean_line_breaks) == BST_UNCHECKED && !IsWindowEnabled(clean_line_breaks),
             "窗口保存失败时恢复到设置轮盘最后提交的清洗开关值");
         SendMessageW(window, WM_CLOSE, 0, 0); pump();
+        // 额外走一次真实的顶层窗口激活切换，并直接用“保存”提交录制。
+        allow_save = true;
+        settings.show(model); pump();
+        SendMessageW(GetParent(slot_action), WM_COMMAND,
+            MAKEWPARAM(2035, BN_CLICKED), reinterpret_cast<LPARAM>(slot_action));
+        SendMessageW(window, WM_KEYDOWN, VK_LWIN, 0);
+        SendMessageW(window, WM_KEYUP, VK_LWIN, 0);
+        HWND other = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"", WS_POPUP,
+            0, 0, 1, 1, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (other) {
+            ShowWindow(other, SW_SHOW);
+            SetActiveWindow(other); pump();
+            expect(GetActiveWindow() == other, "测试辅助窗口取得激活状态");
+            SetActiveWindow(window); pump();
+            DestroyWindow(other);
+        } else expect(false, "创建切换焦点的辅助窗口");
+        SendMessageW(window, WM_KEYDOWN, 'E', 0);
+        SendMessageW(window, WM_KEYUP, 'E', 0);
+        SendMessageW(window, WM_COMMAND, MAKEWPARAM(2001, BN_CLICKED), 0); pump();
+        expect(!IsWindowVisible(window) && saved_settings.wheel.extended_wheel.slots[0].enabled
+            && saved_settings.wheel.extended_wheel.slots[0].hotkey == L"Win+E",
+            "徽标键录入后窗口实际失焦并切回，继续按 E 后直接保存完整组合");
         settings.detach_update_controller();
         expect(!update_controller.has_observer(),
             "settings window synchronously detaches its updater observer before teardown");

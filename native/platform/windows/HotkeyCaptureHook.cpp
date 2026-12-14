@@ -8,11 +8,16 @@ HotkeyCaptureDecision HotkeyCaptureFilter::handle(
     UINT virtual_key,
     UINT scan_code,
     DWORD flags,
-    bool target_foreground) noexcept {
+    bool target_foreground,
+    ULONG_PTR extra_info) noexcept {
     const bool key_down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
     const bool key_up = message == WM_KEYUP || message == WM_SYSKEYUP;
     if (!key_down && !key_up) return {};
-    if ((flags & LLKHF_INJECTED) != 0 || is_emergency_reset_key(virtual_key)) return {};
+    if (is_emergency_reset_key(virtual_key)) return {};
+    // 改键工具转发的徽标键也要在前台录制时截断，避免开始菜单抢走焦点。
+    // 本程序发送的组合键及补偿释放始终透传。
+    const bool win = virtual_key == VK_LWIN || virtual_key == VK_RWIN;
+    if ((flags & LLKHF_INJECTED) && (!win || extra_info == kInputMarker)) return {};
 
     const bool in_range = virtual_key < suppressed_keys_.size();
     const bool pending_release = in_range && suppressed_keys_[virtual_key];
@@ -93,8 +98,8 @@ LRESULT CALLBACK HotkeyCaptureHook::hook_proc(int code, WPARAM wparam, LPARAM lp
     const bool target_foreground = foreground && target_root
         && GetAncestor(foreground, GA_ROOT) == target_root;
     const auto decision = active_hook_->filter_.handle(
-        wparam, event->vkCode, event->scanCode, event->flags, target_foreground);
-    if (decision.suppress) keyboard_input().observe_suppressed_key(
+        wparam, event->vkCode, event->scanCode, event->flags, target_foreground, event->dwExtraInfo);
+    if (decision.suppress && !(event->flags & LLKHF_INJECTED)) keyboard_input().observe_suppressed_key(
         event->vkCode, wparam == WM_KEYDOWN || wparam == WM_SYSKEYDOWN);
     if (decision.deliver && IsWindow(active_hook_->target_)) {
         (void)PostMessageW(active_hook_->target_, active_hook_->delivery_message_,

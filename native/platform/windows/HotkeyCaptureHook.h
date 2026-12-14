@@ -20,7 +20,8 @@ public:
         UINT virtual_key,
         UINT scan_code,
         DWORD flags,
-        bool target_foreground) noexcept;
+        bool target_foreground,
+        ULONG_PTR extra_info = 0) noexcept; // 模拟按键的来源标记。
     void reset() noexcept;
 
 private:

@@ -12,7 +12,6 @@ namespace {
 constexpr DWORD kResetDoubleTapMs = 500;
 constexpr std::array<WORD, 8> kModifierKeys{
     VK_LCONTROL, VK_RCONTROL, VK_LSHIFT, VK_RSHIFT, VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN};
-constexpr ULONG_PTR kInputMarker = 0x534D4B49; // SMKI：本程序的模拟键盘输入标记。
 constexpr InputGeneration kActiveDispatch = InputGeneration{1} << 48;
 constexpr InputGeneration kGenerationMask = kActiveDispatch - 1;
 
@@ -45,7 +44,7 @@ bool native_send(WORD key, bool key_up) noexcept {
 }
 
 bool is_emergency_reset_key(UINT key) noexcept {
-    return key == VK_ESCAPE || key == VK_LWIN || key == VK_RWIN;
+    return key == VK_ESCAPE;
 }
 
 KeyboardInput::KeyboardInput(KeyboardEventSender sender, KeyboardDownQuery down_query)
@@ -126,7 +125,8 @@ void KeyboardInput::observe_raw_key(const RAWINPUT& input, DWORD message_time) n
         && gesture.generation == input_generation && message_time - gesture.first_down_time <= kResetDoubleTapMs;
     if (down) {
         const bool modifier_held = std::any_of(kModifierKeys.begin(), kModifierKeys.end(), [&](WORD modifier) {
-            return modifier != key && physical_down_[modifier].load(std::memory_order_acquire);
+            return physical_down_[modifier].load(std::memory_order_acquire)
+                || physical_suppressed_[modifier].load(std::memory_order_acquire);
         });
         if (was_down || modifier_held) gesture = {};
         else if (!matches) gesture = {input_generation, input.header.hDevice, key, message_time};
